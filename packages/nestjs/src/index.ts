@@ -192,7 +192,11 @@ export class ResourceQueryPipe<TOutput = unknown> implements PipeTransform<
     } catch (error) {
       // A function validator that throws, such as `(body) => schema.parse(body)`.
       const issues = (error as { issues?: unknown }).issues;
-      if (Array.isArray(issues) && issues.every((issue) => typeof issue?.message === "string")) {
+      if (
+        Array.isArray(issues) &&
+        issues.length > 0 &&
+        issues.every((issue) => typeof issue?.message === "string")
+      ) {
         throw invalid(issues.map(standardIssue));
       }
       const messages = (error as { messages?: unknown }).messages;

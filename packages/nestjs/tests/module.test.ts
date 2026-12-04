@@ -187,3 +187,18 @@ describe.skipIf(!connectionString).each(adapters)(
     });
   },
 );
+
+describe("ResourceQueryPipe", () => {
+  it("rethrows an error that is not a validation error", async () => {
+    const broken = new Error("boom");
+    await expect(
+      new ResourceQueryPipe(() => {
+        throw broken;
+      }).transform({}),
+    ).rejects.toBe(broken);
+    const empty = Object.assign(new Error("no issues"), { issues: [] });
+    await expect(new ResourceQueryPipe(() => Promise.reject(empty)).transform({})).rejects.toBe(
+      empty,
+    );
+  });
+});
