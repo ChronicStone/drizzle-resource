@@ -81,7 +81,7 @@ const resource = engine.defineResource("accounts", {
   query: {
     scope: (f, ctx) => f.is("tenant", ctx.tenant),
     search: { allowed: ["name", "upperName", "entries.label"] },
-    pagination: { modes: ["offset", "cursor"] },
+    pagination: { maxCount: "exact", modes: ["offset", "cursor"] },
   },
   summary: (row) => ({ rows: count(), total: sum(row.amount), doubled: sum(row.doubled) }),
 });

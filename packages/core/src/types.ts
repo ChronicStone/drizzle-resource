@@ -168,16 +168,11 @@ export type QueryPaginationInput =
 
 /**
  * The count a page actually carries. `count` is what was used, which can differ from what was
- * requested: `estimated` may fall back to `capped`, and a count that hits its timeout degrades to
- * `none` with `reason: "timeout"`.
+ * requested: the resource's `pagination.maxCount` lowers a more expensive request, and `estimated`
+ * may fall back to `capped`. `none` means no count was asked for.
  */
 export type QueryPageCount =
-  | {
-      count: "none";
-      rowCount: null;
-      /** Present when a requested count was dropped because it exceeded `timeouts.count`. */
-      reason?: "timeout";
-    }
+  | { count: "none"; rowCount: null }
   | { count: "exact"; rowCount: number }
   | {
       count: "capped";
@@ -358,21 +353,20 @@ export interface QueryFacetOption {
  * Aggregated response for a single facet field.
  *
  * `status` narrows the result: `ok` carries buckets, `skipped` means the request's count was
- * capped and `facets.whenCapped` is `"skip"`, `timeout` means the facet exceeded
- * `timeouts.facets`. Skipped and timed-out facets come back with empty `options`.
+ * capped and `facets.whenCapped` is `"skip"`. Skipped facets come back with empty `options`.
  *
  * The engine always sets `status`. It is optional in the type so that facets built by hand, such
  * as the ones a custom strategy returns, keep compiling: an absent `status` means `ok`.
  */
 export interface QueryFacetResult<TField extends string = string> extends QueryFacetBase<TField> {
   /** `"ok"` when absent. `"skipped"` comes with `reason: "above-cap"`. */
-  status?: "ok" | "skipped" | "timeout";
+  status?: "ok" | "skipped";
   reason?: "above-cap";
 }
 
 /** A {@link QueryFacetResult} as a union on `status`, for narrowing in a `switch`. */
 export type QueryFacetOutcome<TField extends string = string> = QueryFacetBase<TField> &
-  ({ status?: "ok" } | { status: "skipped"; reason: "above-cap" } | { status: "timeout" });
+  ({ status?: "ok" } | { status: "skipped"; reason: "above-cap" });
 
 /** Facet payload without `status`. */
 export interface QueryFacetBase<TField extends string = string> {
@@ -916,8 +910,6 @@ export interface QueryResourceUtils<
   }) => Promise<{
     summary: Record<string, unknown>;
     rowCount?: number;
-    /** `timeout`: `timeouts.summary` was exceeded and every summary value is `null`. */
-    status: "ok" | "timeout";
   }>;
   resolveField: (path: string) => FieldRegistryEntry | undefined;
 }
@@ -941,12 +933,6 @@ export interface ResourceQuerySearchConfig<TField extends string> {
    * ```
    */
   defaults?: readonly TField[];
-  /**
-   * Milliseconds a search request without an exact count may spend on its ordinary plan before the
-   * engine retries with the trigram-indexed plan (default 25). Only applies when every searched
-   * column has a `pg_trgm` index; see the search guide for what it costs.
-   */
-  planBudget?: number;
 }
 
 /**
@@ -1015,8 +1001,6 @@ export interface ResourceQueryFacetsConfig<TField extends string> {
    * `Infinity` always shares one statement. The engine shares one statement when PostgreSQL has no
    * estimate. When facets are split, at most four statements of a request run at once (the cap is
    * per request, not per pool), one after the other in a transaction the caller passed in, which makes splitting worth less below about 200,000 rows.
-   * A split exact count is timed by `timeouts.count`, and a request whose facets queue behind each
-   * other can take up to `ceil(n / 4)` times `timeouts.facets`.
    */
   splitAbove?: number;
 }
@@ -1029,21 +1013,13 @@ export interface ResourceQueryPaginationConfig {
    * `estimated` counts at or below this size are replaced by an exact `capped` count.
    */
   countCap?: number;
-}
-
-/**
- * Per-stage statement timeouts in milliseconds, applied with `SET LOCAL statement_timeout` inside
- * a transaction. Only configured stages pay for the transaction. A stage that times out degrades
- * instead of failing the request:
- *
- * - `count`: `pageInfo` becomes `{ count: "none", rowCount: null, reason: "timeout" }`.
- * - `facets`: the affected facets come back with `status: "timeout"` and empty `options`.
- * - `summary`: the response carries `summaryStatus: "timeout"` and every summary value is `null`.
- */
-export interface ResourceQueryTimeoutsConfig {
-  count?: number;
-  facets?: number;
-  summary?: number;
+  /**
+   * The most expensive count a client gets (default `"capped"`). Counts cost, from cheapest:
+   * `none`, `estimated`, `capped`, `exact`. A request asking for more is lowered to this mode, and
+   * `pageInfo.count` says which one ran. A request asking for less keeps it: `none` stays `none`.
+   * `scan({ count: "exact" })` is never lowered.
+   */
+  maxCount?: QueryCountMode;
 }
 
 export interface ResourceQueryPaginationDefaultsConfig {
@@ -1279,15 +1255,12 @@ export interface ResourceQueryConfig<
   defaults?: ResourceQueryDefaultsConfig;
   /** Defensive limits for request complexity and result size. */
   validation?: ResourceQueryValidationConfig;
-  /** Statement timeouts per stage, in milliseconds. */
-  timeouts?: ResourceQueryTimeoutsConfig;
 }
 
 export interface ResourceRuntimeQueryConfig<TField extends string> {
   search: {
     allowed: Set<TField>;
     defaults: TField[];
-    planBudget: number;
   };
   sort: {
     disabled: Set<TField>;
@@ -1305,10 +1278,10 @@ export interface ResourceRuntimeQueryConfig<TField extends string> {
   pagination: {
     modes: Set<QueryPagination["mode"]>;
     countCap: number;
+    maxCount: QueryCountMode;
   };
   defaults: ResourceQueryDefaultsConfig;
   validation: Required<ResourceQueryValidationConfig>;
-  timeouts: ResourceQueryTimeoutsConfig;
 }
 
 type TypesEqual<TLeft, TRight> =

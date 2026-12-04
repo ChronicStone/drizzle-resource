@@ -35,13 +35,8 @@ import {
 import { explainCaptured } from "./explain.js";
 import type { CapturedStatement, QueryEvent, QueryObserver } from "./observe.js";
 import { createQueryFilterBuilder } from "./filters.js";
-import {
-  defaultCountCap,
-  defaultFacetSplitRows,
-  defaultQueryValidation,
-  defaultSearchPlanBudget,
-} from "./contracts.js";
-import { isCallerTransaction, isPostgresDatabase, withScanDatabase } from "./postgres.js";
+import { defaultCountCap, defaultFacetSplitRows, defaultQueryValidation } from "./contracts.js";
+import { isPostgresDatabase, withScanDatabase } from "./postgres.js";
 import { isAboveCap, skippedFacets, withFacetStatus } from "./capped.js";
 import { createIndexCheckRegistry, runIndexChecks } from "./index-check.js";
 import type { CheckIndexesOptions, IndexCheckTarget } from "./index-check.js";
@@ -153,6 +148,9 @@ function assertRequestLimits(
   }
 }
 
+/** What each count mode costs, cheapest first: the resource's `pagination.count` is a ceiling. */
+const countCost = { none: 0, estimated: 1, capped: 2, exact: 3 } as const;
+
 function assertGuardOptions(root: unknown, query: any) {
   const name = String(root);
   const positive = (value: unknown) =>
@@ -164,15 +162,21 @@ function assertGuardOptions(root: unknown, query: any) {
   if (maxPageIndex !== undefined && maxPageIndex !== Infinity && !positive(maxPageIndex)) {
     throw new Error(`Max page index for resource "${name}" must be a positive safe integer`);
   }
-  for (const stage of ["count", "facets", "summary"] as const) {
-    if (!positive(query?.timeouts?.[stage])) {
-      throw new Error(
-        `The ${stage} timeout for resource "${name}" must be a positive number of milliseconds`,
-      );
-    }
+  const maxCount = query?.pagination?.maxCount ?? "capped";
+  if (!Object.hasOwn(countCost, maxCount)) {
+    throw new Error(
+      `Pagination maxCount for resource "${name}" must be "none", "estimated", "capped" or "exact"`,
+    );
   }
-  if (!positive(query?.search?.planBudget)) {
-    throw new Error(`The search plan budget for resource "${name}" must be a positive integer`);
+  const defaultCount = query?.defaults?.pagination?.count;
+  if (
+    defaultCount !== undefined &&
+    countCost[defaultCount as keyof typeof countCost] >
+      countCost[maxCount as keyof typeof countCost]
+  ) {
+    throw new Error(
+      `The default count "${defaultCount}" for resource "${name}" is above its pagination.maxCount "${maxCount}"`,
+    );
   }
   const whenCapped = query?.facets?.whenCapped;
   if (whenCapped !== undefined && whenCapped !== "skip" && whenCapped !== "run") {
@@ -642,7 +646,6 @@ export function createQueryEngine<
           search: {
             allowed: allowedSearchFields,
             defaults: defaultFields as any[],
-            planBudget: options.query?.search?.planBudget ?? defaultSearchPlanBudget,
           },
           sort: {
             disabled: disabledSortFields,
@@ -660,8 +663,8 @@ export function createQueryEngine<
           pagination: {
             modes: paginationModes,
             countCap: options.query?.pagination?.countCap ?? defaultCountCap,
+            maxCount: options.query?.pagination?.maxCount ?? "capped",
           },
-          timeouts: { ...options.query?.timeouts },
           defaults: {
             pagination: options.query?.defaults?.pagination,
             sorting: options.query?.sort?.defaults,
@@ -777,16 +780,6 @@ export function createQueryEngine<
               },
             },
           });
-          if (
-            isCallerTransaction(database) &&
-            prepared.search.value.length > 0 &&
-            prepared.pagination.count !== "exact" &&
-            planning.filter((event) => event.sql.startsWith("explain")).length >= 2
-          ) {
-            notes.push(
-              "search: inside a transaction you pass, the engine chooses between the ordinary and the indexed plan by the planner's cost and applies no budget",
-            );
-          }
           return explainCaptured({
             resource: String(root),
             database,
@@ -799,7 +792,6 @@ export function createQueryEngine<
             planning,
             analyze,
             countCap: resource.queryConfig.pagination.countCap,
-            timeouts: resource.queryConfig.timeouts,
             facetSplitAbove: resource.queryConfig.facets.splitAbove,
             allowsCursor: paginationModes.has("cursor"),
             relationSorts: prepared.sorting
@@ -967,7 +959,7 @@ export function createQueryEngine<
               : { mode: "offset", pageIndex: 1, pageSize: batchSize, count },
           },
           args.context,
-          { execution: { maxPageSize: batchSize } },
+          { execution: { maxPageSize: batchSize }, keepCount: true },
         );
         const hydrationRelations = resolveHydrationRelations("query", args.load);
         const projection = resolveProjection(hydrationRelations, args.view);
@@ -1184,7 +1176,7 @@ export function createQueryEngine<
         }
 
         if (aggregate) {
-          Object.assign(response, { summary: aggregate.summary, summaryStatus: aggregate.status });
+          Object.assign(response, { summary: aggregate.summary });
         }
 
         if (
@@ -1226,12 +1218,19 @@ export function createQueryEngine<
         executionOptions: {
           execution?: ResourceQueryExecutionOptions;
           trustedInput?: boolean;
+          /** A scan is the server's own call: its exact total is never lowered. */
+          keepCount?: boolean;
         } = {},
       ) {
-        const normalizedRequest = normalizeRequest(request, defaultFields as readonly string[], {
+        const normalized = normalizeRequest(request, defaultFields as readonly string[], {
           pagination: options.query?.defaults?.pagination,
           sorting: options.query?.sort?.defaults,
         });
+        const ceiling = resource.queryConfig.pagination.maxCount;
+        const normalizedRequest =
+          !executionOptions.keepCount && countCost[normalized.pagination.count] > countCost[ceiling]
+            ? { ...normalized, pagination: { ...normalized.pagination, count: ceiling } }
+            : normalized;
 
         const limits = resolveExecutionLimits(
           resource.queryConfig.validation,

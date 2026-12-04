@@ -86,7 +86,7 @@ const result = await ordersResource.query({
 });
 
 result.rows; // typed rows, with customer and orderLines loaded
-result.pageInfo; // next cursor, and the exact count when requested
+result.pageInfo; // next cursor, and the count when requested
 result.facets; // bucket counts per requested facet
 ```
 
@@ -126,7 +126,7 @@ Each stage can be replaced with your own implementation through `strategy.*`. [S
 - Nested AND / OR filter groups, with the operators that fit each field's type
 - Search across the fields and relations you allow
 - Several sort keys at once, and fields where sorting is turned off
-- Offset or cursor pagination, with an exact count or none
+- Offset or cursor pagination, with exact, capped, estimated or no counts, and the most a client may ask for set by the resource
 - Facet counts that ignore their own filter, for filter sidebars
 - Totals from your own aggregates (`count()`, `sum(...)`), typed from the expression
 - Field policy: hide a field, or stop it from being filtered, searched or sorted

@@ -54,14 +54,17 @@ import {
   isPostgresDatabase,
   probePostgresSearch,
   scanPostgresCursor,
-  withStatementTimeout,
 } from "./postgres.js";
-import { isAboveCap, skippedFacets, timedOutFacet } from "./capped.js";
+import { isAboveCap, skippedFacets } from "./capped.js";
+import { indexedSearchPageRows, probeLimit } from "./contracts.js";
 import { createStatementObserver } from "./observe.js";
 import type { CapturedStatement, QueryObserver } from "./observe.js";
 
-/** The indexed search plan gets this many times `search.planBudget` before the ordinary plan returns. */
-const indexedBudgetFactor = 4;
+/** What the probe of a steered search found: `truncated` when it stopped at its limit. */
+interface SearchProbe {
+  found: number;
+  truncated: boolean;
+}
 
 /** Most statements of one request that run at the same time when facets are split. */
 const maxSplitStatements = 4;
@@ -574,15 +577,6 @@ export function createQueryResourceUtils<
     ignoreFilter: isScopeFilterNode,
     capture,
   });
-  /** A dry run applies no timeouts: it runs nothing. */
-  async function withTimeout<TResult>(
-    milliseconds: number | undefined,
-    run: (db: QueryEngineDb) => Promise<TResult>,
-  ) {
-    if (observer.dry) return { timedOut: false as const, value: await run(database) };
-    return withStatementTimeout(database, milliseconds, run);
-  }
-
   if (database !== config.db && config.models) {
     resource = {
       ...resource,
@@ -606,7 +600,11 @@ export function createQueryResourceUtils<
   const indexedSearchColumns = new Set<PgColumn>();
   const searchPlans = new WeakMap<QueryRequest, Promise<void>>();
   const indexedSearchRequests = new WeakSet<QueryRequest>();
-  const budgetedSearches = new WeakSet<QueryRequest>();
+  /** Searches whose plan the probe chooses: every searched column has a trigram index. */
+  const steeredSearches = new WeakSet<QueryRequest>();
+  /** Indexed searches whose union branches stop after this many distinct roots (the probe). */
+  const branchLimits = new WeakMap<QueryRequest, number>();
+  const probes = new WeakMap<QueryRequest, Promise<SearchProbe>>();
 
   function resolveField(path: string) {
     return resource.fields.get(path);
@@ -794,107 +792,46 @@ export function createQueryResourceUtils<
         }
       }),
     );
-    const indexed = compileIndexedSearch(request);
-    if (!indexed) return;
-    if (request.pagination.count !== "exact" && !isCallerTransaction(database)) {
-      // Without an exact count PostgreSQL's estimate cannot tell a rare term from a common one
-      // (it assumes millions of matches for both), so it walks the sort index for a rare term.
-      // The count and the page of the request each run the ordinary plan with a time budget
-      // instead, and `plannedSearch` tries the indexed plan only when the budget runs out.
-      budgetedSearches.add(request);
-      return;
-    }
-    const filter = compileFilterNode(normalizeFilters(request.filters));
-    const queries = [compileSearch(search), indexed].map((predicate) => {
-      const where = and(filter, predicate);
-      const matching = applyOuterJoins(
-        (database as any).select({ id: rootTable.id }).from(rootTable),
-        request,
-      ).where(where);
-      const page = matching
-        .orderBy(...compileOrderBy(request.sorting))
-        .limit(request.pagination.pageSize)
-        .offset(
-          request.pagination.mode === "offset"
-            ? (request.pagination.pageIndex - 1) * request.pagination.pageSize
-            : 0,
-        );
-      if (request.pagination.count === "none") return page.getSQL();
-      const count = applyOuterJoins(
-        (database as any).select({ count: sql`count(*)` }).from(rootTable),
-        request,
-      ).where(where);
-      return sql`select (${count}) as total, array(select id from (${page}) as page) as ids`;
-    });
-    const [ordinaryCost, indexedCost] = await Promise.all(
-      queries.map((query) =>
-        estimatePostgresQuery(database, query, "Total Cost", { observer, request }),
-      ),
-    );
-    if (ordinaryCost !== undefined && indexedCost !== undefined && indexedCost < ordinaryCost) {
-      indexedSearchRequests.add(request);
-    }
+    if (!compileIndexedSearch(request)) return;
+    // PostgreSQL's estimate cannot tell a rare term from a common one (it assumes millions of
+    // matches for both), so neither the planner nor its costs can pick the plan. `probeSearch`
+    // counts the matches instead, and the page follows what it found.
+    steeredSearches.add(request);
   }
 
   /**
-   * Run one statement of a search that has no exact count (the count, or the page). Each such
-   * statement makes its own choice, because what one statement learns says nothing about the
-   * next: a capped count stops at its cap, and the page behind it still has to sort every match.
-   *
-   * 1. The ordinary plan runs with `search.planBudget`. A common term finishes within it and costs
-   *    what it always cost. A rare term makes PostgreSQL walk the whole sort index.
-   * 2. On a miss, the indexed plan gets `indexedBudgetFactor` times the budget. A busy server can
-   *    make a common term miss the first budget, and the indexed plan is the wrong plan for it.
-   * 3. If that misses too, the ordinary plan runs with no budget.
-   *
-   * The page starts at step 2 (`first: "indexed"`) when the capped count before it came back under
-   * its cap: the count is then exact and small, so the indexed plan reads at most that many
-   * matches. A count that hit the cap says the matches are common, and the page starts at step 1.
-   *
-   * The worst case for one statement is both budgets plus the ordinary time. The indexed attempt
-   * runs on a copy of the request, so no other statement of the request sees its plan.
+   * Count the matches of a steered search through the trigram indexes, up to
+   * `probeLimit`: 10,001 rows, or `countCap + 1` for a capped count above it. Every union branch selects distinct roots and stops at
+   * that limit: a branch that reaches it already proves more matches than the limit, so stopping
+   * it never changes the answer. Measured on 1M rows: 1 to 48 ms for any term, where the ordinary
+   * plan takes 180 to 350 ms for a rare one. One probe per request, whatever reads it.
    */
-  async function plannedSearch<TResult>(
-    request: QueryRequest,
-    db: QueryEngineDb,
-    run: (db: QueryEngineDb, planned: QueryRequest) => Promise<TResult>,
-    first: "ordinary" | "indexed" = "ordinary",
-  ): Promise<TResult> {
-    if (!budgetedSearches.has(request)) return run(db, request);
-    const budget = resource.queryConfig.search.planBudget;
-    if (observer.dry) {
-      // A dry run cannot tell which attempt a statement ends on. It captures the statements the
-      // attempts build, the ordinary plan and the indexed plan, and `explain` runs them in the
-      // order the engine does. Facets and the summary never take part: they keep the ordinary plan.
-      const from = observer.captured();
-      const ordinary = run(db, request);
-      const between = observer.captured();
-      const indexedRequest = { ...request };
-      indexedSearchRequests.add(indexedRequest);
-      void run(db, indexedRequest);
-      observer.annotate(from, between, { attempt: "ordinary", budget });
-      observer.annotate(between, observer.captured(), {
-        attempt: "indexed",
-        budget: budget * indexedBudgetFactor,
-      });
-      return ordinary;
-    }
-    if (first === "ordinary") {
-      const ordinary = await withStatementTimeout(db, budget, (d) => run(d, request), {
-        capToCurrent: true,
-      });
-      if (!ordinary.timedOut) return ordinary.value;
-    }
-    const indexedRequest = { ...request };
-    indexedSearchRequests.add(indexedRequest);
-    const indexed = await withStatementTimeout(
-      db,
-      budget * indexedBudgetFactor,
-      (d) => run(d, indexedRequest),
-      { capToCurrent: true },
-    );
-    if (!indexed.timedOut) return indexed.value;
-    return run(db, request);
+  function probeSearch(request: QueryRequest): Promise<SearchProbe> {
+    const known = probes.get(request);
+    if (known) return known;
+    const limit = probeLimit(request.pagination.count, countCap());
+    const probeRequest = { ...request };
+    indexedSearchRequests.add(probeRequest);
+    branchLimits.set(probeRequest, limit);
+    const pending = Promise.resolve(
+      observer.run(
+        "count",
+        request,
+        buildCappedCountQuery(probeRequest, database, limit),
+        observer.dry
+          ? {
+              dry: [{ rowCount: limit }],
+              note: `counts the matches through the trigram indexes, up to ${limit.toLocaleString("en-US")}`,
+              search: "probe",
+            }
+          : undefined,
+      ),
+    ).then(([total]: Array<{ rowCount: unknown }>) => {
+      const found = Number(total?.rowCount ?? 0);
+      return { found, truncated: found >= limit };
+    });
+    probes.set(request, pending);
+    return pending;
   }
 
   function compileSearch(search: QueryRequest["search"], request?: QueryRequest) {
@@ -947,17 +884,20 @@ export function createQueryResourceUtils<
       );
     if (!indexed) return undefined;
     const filter = compileFilterNode(normalizeFilters(request.filters));
+    const limit = branchLimits.get(request);
     const branches = entries.map((entry) => {
       const joins = buildOuterJoins(resource, {
         ...request,
         sorting: [],
         search: { ...search, fields: [entry!.path] },
       });
-      const query = joinRelationSteps(
-        (database as any).select({ id: rootTable.id }).from(rootTable),
-        config.schema,
-        joins,
-      ).where(
+      // A filter through a relation whose key is not unique repeats a root: a limited branch
+      // must count distinct roots, or copies of one root could fill its limit.
+      const select =
+        limit !== undefined && !preservesRootCardinality(joins)
+          ? (database as any).selectDistinct({ id: rootTable.id })
+          : (database as any).select({ id: rootTable.id });
+      const query = joinRelationSteps(select.from(rootTable), config.schema, joins).where(
         and(
           filter,
           buildExistsCondition(
@@ -969,7 +909,7 @@ export function createQueryResourceUtils<
           ),
         ),
       );
-      return sql`(${query})`;
+      return sql`(${limit === undefined ? query : query.limit(limit)})`;
     });
     return inArray(rootTable.id, sql`(${sql.join(branches, sql` union `)})`);
   }
@@ -1101,7 +1041,11 @@ export function createQueryResourceUtils<
   }
 
   /** Counts at most `cap + 1` matching rows: the extra row tells "exactly cap" from "more". */
-  function buildCappedCountQuery(request: QueryRequest, db: QueryEngineDb = database) {
+  function buildCappedCountQuery(
+    request: QueryRequest,
+    db: QueryEngineDb = database,
+    limit = countCap() + 1,
+  ) {
     const countPlan = buildAggregatePlan(request);
     const matching = preservesRootCardinality(countPlan.joins)
       ? joinRelationSteps(
@@ -1114,12 +1058,9 @@ export function createQueryResourceUtils<
           config.schema,
           countPlan.joins,
         );
-    return (db as any).select({ rowCount: sql<number>`count(*)` }).from(
-      matching
-        .where(countPlan.where)
-        .limit(countCap() + 1)
-        .as("capped_matching_ids"),
-    );
+    return (db as any)
+      .select({ rowCount: sql<number>`count(*)` })
+      .from(matching.where(countPlan.where).limit(limit).as("capped_matching_ids"));
   }
 
   /**
@@ -1173,34 +1114,42 @@ export function createQueryResourceUtils<
         return { count: "estimated", rowCount: Math.round(estimate) };
       }
     }
-    const outcome = await withTimeout(
-      resource.queryConfig.timeouts.count,
-      async (db): Promise<QueryPageCount> => {
-        if (mode === "exact") {
-          const [total] = await observer.run(
-            "count",
-            request,
-            buildCountQuery(request, db),
-            observer.dry ? { dry: [{ rowCount: dryExactCount }] } : undefined,
-          );
-          return { count: "exact", rowCount: Number(total?.rowCount ?? 0) };
-        }
-        const [total] = await plannedSearch<Array<{ rowCount: unknown }>>(
-          request,
-          db,
-          async (planned, plannedRequest) =>
-            observer.run(
-              "count",
-              request,
-              buildCappedCountQuery(plannedRequest, planned),
-              observer.dry ? { dry: [{ rowCount: cap }] } : undefined,
-            ),
-        );
-        const found = Number(total?.rowCount ?? 0);
-        return { count: "capped", rowCount: Math.min(found, cap), exact: found <= cap };
-      },
+    if (steeredSearches.has(request)) {
+      const probe = await probeSearch(request);
+      if (mode !== "exact") {
+        return { count: "capped", rowCount: Math.min(probe.found, cap), exact: probe.found <= cap };
+      }
+      if (!probe.truncated) return { count: "exact", rowCount: probe.found };
+      // Past the probe's limit the matches are common: counting them through a union of the
+      // trigram indexes would read every one twice, so the exact count takes the ordinary plan.
+    }
+    if (mode === "exact") {
+      const [total] = await observer.run(
+        "count",
+        request,
+        buildCountQuery(request, database),
+        observer.dry
+          ? {
+              dry: [{ rowCount: dryExactCount }],
+              ...(steeredSearches.has(request)
+                ? {
+                    note: "runs only when the probe reaches its limit",
+                    search: "ordinary" as const,
+                  }
+                : {}),
+            }
+          : undefined,
+      );
+      return { count: "exact", rowCount: Number(total?.rowCount ?? 0) };
+    }
+    const [total] = await observer.run(
+      "count",
+      request,
+      buildCappedCountQuery(request, database),
+      observer.dry ? { dry: [{ rowCount: cap }] } : undefined,
     );
-    return outcome.timedOut ? { count: "none", rowCount: null, reason: "timeout" } : outcome.value;
+    const found = Number(total?.rowCount ?? 0);
+    return { count: "capped", rowCount: Math.min(found, cap), exact: found <= cap };
   }
 
   function buildCursorBoundary(request: QueryRequest, cursor: string) {
@@ -1321,7 +1270,7 @@ export function createQueryResourceUtils<
     // Only a count that is exact tells whether a next page exists; every other page looks ahead.
     const needsLookahead =
       request.pagination.mode === "cursor" || (!isExactCount(count) && !inferCount);
-    // The search plan is read while the query is built, so each attempt builds it again.
+    // The search plan is read while the query is built, so each plan builds the query again.
     const fetchPage = async (db: QueryEngineDb, planned: QueryRequest) => {
       const whereClause = buildWhereClause(planned);
       let idsQuery: any;
@@ -1350,10 +1299,42 @@ export function createQueryResourceUtils<
       return (await (intercepted ??
         observer.run("ids", request, pageQuery, observer.dry ? { dry: [] } : undefined))) as any[];
     };
-    // A capped count that fits under its cap is exact and small, so the indexed plan reads at most
-    // that many matches. A count that hit the cap says the matches are common: walk the sort index.
-    const pageFirst = count.count === "capped" && count.exact ? "indexed" : "ordinary";
-    const queriedRows = await plannedSearch(request, database, fetchPage, pageFirst);
+    // Few matches: sort them all, found through the trigram indexes. Many: walk the sort index and
+    // stop after one page. The probe was already run by the count, or runs here for a page without
+    // one. Rows after a cursor are some of the matches, so "few" stays true for them.
+    let queriedRows: any[];
+    if (steeredSearches.has(request) && !inferCount) {
+      const probe = await probeSearch(request);
+      const indexedRequest = { ...request };
+      indexedSearchRequests.add(indexedRequest);
+      if (observer.dry) {
+        // A dry run cannot know what the probe finds. It captures both page plans, and `explain`
+        // runs the one the probe selects.
+        const from = observer.captured();
+        await fetchPage(database, indexedRequest);
+        const between = observer.captured();
+        queriedRows = await fetchPage(database, request);
+        const rows = indexedSearchPageRows.toLocaleString("en-US");
+        observer.annotate(from, between, {
+          search: "indexed",
+          note: `runs when the probe finds at most ${rows} matches`,
+        });
+        observer.annotate(between, observer.captured(), {
+          search: "ordinary",
+          note: `runs when the probe finds more than ${rows} matches`,
+        });
+      } else if (probe.found === 0) {
+        // Nothing matches: the page would read nothing, so it does not run.
+        queriedRows = [];
+      } else {
+        queriedRows = await fetchPage(
+          database,
+          probe.found <= indexedSearchPageRows ? indexedRequest : request,
+        );
+      }
+    } else {
+      queriedRows = await fetchPage(database, request);
+    }
     if (inferCount) count = { count: "exact", rowCount: queriedRows.length };
     const hasNextPage =
       request.pagination.mode === "offset" && isExactCount(count)
@@ -1530,35 +1511,25 @@ export function createQueryResourceUtils<
       : selection;
     const joins = buildOuterJoins(resource, aggregateRequest);
     const direct = preservesRootCardinality(joins);
-    const outcome = await withTimeout(resource.queryConfig.timeouts.summary, async (db) => {
-      const query = (db as any).select(selected).from(rootTable);
-      return (await observer.run(
-        "summary",
-        request,
-        direct
-          ? joinRelationSteps(query, config.schema, joins).where(buildWhereClause(aggregateRequest))
-          : query.where(inArray(rootTable.id, buildMatchingIdsSelect(aggregateRequest))),
-        observer.dry
-          ? {
-              dry: [{ ...(includeCount ? { [countKey]: dryExactCount } : {}) }],
-              carriesCount: includeCount,
-            }
-          : undefined,
-      )) as Array<Record<string, unknown>>;
-    });
-    if (outcome.timedOut) {
-      return {
-        summary: Object.fromEntries(Object.keys(selection).map((key) => [key, null])),
-        rowCount: undefined,
-        status: "timeout" as const,
-      };
-    }
-    const rows = outcome.value;
+    const query = (database as any).select(selected).from(rootTable);
+    const rows = (await observer.run(
+      "summary",
+      request,
+      direct
+        ? joinRelationSteps(query, config.schema, joins).where(buildWhereClause(aggregateRequest))
+        : query.where(inArray(rootTable.id, buildMatchingIdsSelect(aggregateRequest))),
+      observer.dry
+        ? {
+            dry: [{ ...(includeCount ? { [countKey]: dryExactCount } : {}) }],
+            carriesCount: includeCount,
+          }
+        : undefined,
+    )) as Array<Record<string, unknown>>;
     if (rows.length !== 1) throw new Error("Summary query must return exactly one aggregate row");
     const row = rows[0]!;
     const rowCount = includeCount ? (row[countKey] as number) : undefined;
     if (includeCount) delete row[countKey];
-    return { summary: row, rowCount, status: "ok" as const };
+    return { summary: row, rowCount };
   }
 
   async function executeHydratedPage({
@@ -2018,15 +1989,6 @@ export function createQueryResourceUtils<
       return Number(row?.count ?? 0);
     }
 
-    // A facet that exceeds `timeouts.facets` degrades alone; the others keep their buckets.
-    const timedOut = new Set<number>();
-    async function timedFacets(
-      members: typeof plans,
-      run: (db: QueryEngineDb) => Promise<void>,
-    ): Promise<void> {
-      const outcome = await withTimeout(resource.queryConfig.timeouts.facets, run);
-      if (outcome.timedOut) for (const member of members) timedOut.add(member.index);
-    }
     const missing = new Map<number, number>();
     const tasks: Array<() => Promise<void>> = [
       // Without a grouping statement to carry it, the exact count is a statement of its own.
@@ -2037,24 +1999,18 @@ export function createQueryResourceUtils<
             },
           ]
         : []),
-      ...groups.map(
-        (group) => () =>
-          timedFacets(group, (db) =>
-            group === countGroup
-              ? resolveGroupingSets(group, db, true)
-              : group.length === 1
-                ? resolveSingle(group[0]!, db)
-                : resolveGroupingSets(group, db),
-          ),
-      ),
+      ...groups.map((group) => async () => {
+        await (group === countGroup
+          ? resolveGroupingSets(group, database, true)
+          : group.length === 1
+            ? resolveSingle(group[0]!, database)
+            : resolveGroupingSets(group, database));
+      }),
       ...plans
         .filter((plan) => plan.facet.missing)
-        .map(
-          (plan) => () =>
-            timedFacets([plan], async (db) => {
-              missing.set(plan.index, await resolveMissing(plan, db));
-            }),
-        ),
+        .map((plan) => async () => {
+          missing.set(plan.index, await resolveMissing(plan, database));
+        }),
     ];
     if (split) {
       // A transaction of the caller has one connection: its statements follow each other.
@@ -2065,7 +2021,6 @@ export function createQueryResourceUtils<
     for (const [index, value] of missing) {
       if (results[index]) results[index] = { ...results[index]!, missing: value };
     }
-    for (const index of timedOut) results[index] = timedOutFacet(String(facets[index]!.key));
 
     return {
       facets: results,

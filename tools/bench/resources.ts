@@ -57,7 +57,7 @@ function defineOne(engine: any, shape: Shape): Resource {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     summary: (fields: any) => ({ total: sql<number>`sum(${fields.orgId})`.mapWith(Number) }),
     query: {
-      pagination: { modes: ["offset", "cursor"] },
+      pagination: { maxCount: "exact", modes: ["offset", "cursor"] },
       sort: { defaults: [{ key: "createdAt", dir: "desc" }], disabled: disabledSorts },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       ...(shape.scoped

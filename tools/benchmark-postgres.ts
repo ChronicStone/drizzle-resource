@@ -64,7 +64,7 @@ function makeResource(factory: typeof createQueryEngine) {
     relations: { account: true },
     summary: (fields) => ({ total: sql<number>`sum(${fields.month})`.mapWith(Number) }),
     query: {
-      pagination: { modes: ["offset", "cursor"] },
+      pagination: { maxCount: "exact", modes: ["offset", "cursor"] },
       facets: { allowed: ["year", "month", "billed", "account.name", "account.type"] },
     },
   });

@@ -70,7 +70,7 @@ export function createObserveFixture(options: {
     relations: { customer: true },
     summary: (fields) => ({ total: sql<number>`sum(${fields.amount})`.mapWith(Number) }),
     query: {
-      pagination: { modes: ["offset", "cursor"] },
+      pagination: { maxCount: "exact", modes: ["offset", "cursor"] },
       search: { allowed: ["reference", "customer.name"] },
       facets: { allowed: ["status", "region", "customer.country"] },
     },
@@ -79,14 +79,14 @@ export function createObserveFixture(options: {
   const groupedResource = engine.defineResource("orders", {
     relations: { customer: true },
     query: {
-      pagination: { modes: ["offset", "cursor"] },
+      pagination: { maxCount: "exact", modes: ["offset", "cursor"] },
       facets: { allowed: ["status", "region", "customer.country"], splitAbove: Infinity },
     },
   });
   /** Same table, no cursor mode, scoped: for shapes and for the "allow cursor" advice. */
   const scopedResource = engine.withContext<{ region: string }>().defineResource("orders", {
     query: {
-      pagination: { modes: ["offset"] },
+      pagination: { maxCount: "exact", modes: ["offset"] },
       scope: (filters, context) => filters.is("region", context.region),
     },
   });

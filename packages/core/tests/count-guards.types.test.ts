@@ -42,9 +42,7 @@ describe("types that keep compiling", () => {
       options: [],
     };
     expect(facet.status ?? "ok").toBe("ok");
-    expectTypeOf<QueryFacetResult["status"]>().toEqualTypeOf<
-      "ok" | "skipped" | "timeout" | undefined
-    >();
+    expectTypeOf<QueryFacetResult["status"]>().toEqualTypeOf<"ok" | "skipped" | undefined>();
     expect(skipped.status).toBe("skipped");
   });
 
@@ -62,7 +60,7 @@ describe("types that keep compiling", () => {
     const label = (info: QueryPageInfo) => {
       switch (info.count) {
         case "none":
-          return info.reason ?? "none";
+          return "none";
         case "exact":
           return String(info.rowCount);
         case "capped":

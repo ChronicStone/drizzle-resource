@@ -325,238 +325,90 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
     ).toEqual([]);
   });
 
-  describe("a search without an exact count", () => {
-    const request = pageRequest({
-      pagination: noCount,
-      search: { value: "ref-29999", fields: ["reference", "customer.name"] },
-    });
-    const resourceWith = (planBudget: number) =>
-      fixture.engine.defineResource("orders", {
-        relations: { customer: true },
-        query: {
-          pagination: { modes: ["offset"] },
-          search: { allowed: ["reference", "customer.name"], planBudget },
-        },
-      });
-
-    it("explains both attempts and says which the engine takes, without running anything", async () => {
-      const report = await ordersResource.explain({ request });
-      const [ordinary, indexed] = report.stages.filter((stage) => stage.stage === "ids");
-      expect(ordinary).toMatchObject({ attempt: "ordinary" });
-      expect(indexed).toMatchObject({ attempt: "indexed" });
-      expect(ordinary!.sql).not.toBe(indexed!.sql);
-      expect(ordinary!.label).toBe("page: 1st attempt, 25 ms, ordinary plan");
-      expect(indexed!.label).toBe("page: 2nd attempt, 100 ms, indexed plan");
-      expect(report.notes.join("\n")).toMatch(
-        /^search, the page: the engine runs the ordinary plan with a 25 ms budget; if that runs over it tries the indexed plan with 100 ms; if that runs over too it runs the ordinary plan again with no budget\./,
-      );
-      expect(report.notes.join("\n")).toMatch(
-        /PostgreSQL costs the ordinary plan at [\d,]+ and the indexed plan at [\d,]+/,
-      );
-    });
-
-    it("keeps the ordinary plan under analyze when it fits its budget", async () => {
-      const report = await resourceWith(60_000).explain({ request, analyze: true });
-      const ids = report.stages.filter((stage) => stage.stage === "ids");
-      expect(ids).toHaveLength(1);
-      expect(ids[0]).toMatchObject({
-        attempt: "ordinary",
-        budget: { ms: 60_000, exceeded: false },
-      });
-      expect(report.notes.join("\n")).toContain(
-        "the ordinary plan finished within its 60000 ms budget, so query keeps it",
-      );
-    });
-
-    it("moves to the indexed attempt, with four times the budget, when the ordinary one runs over", async () => {
-      const report = await resourceWith(1).explain({ request, analyze: true });
-      const ids = report.stages.filter((stage) => stage.stage === "ids");
-      expect(ids.slice(0, 2).map((stage) => stage.attempt)).toEqual(["ordinary", "indexed"]);
-      expect(ids[0]!.budget).toEqual({ ms: 1, exceeded: true });
-      expect(ids[0]!.summary).toMatch(/^stopped at its 1 ms budget; planned: /);
-      expect(ids[1]!.budget!.ms).toBe(4);
-      // When the indexed attempt runs over too, the ordinary plan runs once more with no budget.
-      const final = ids.filter((stage) => stage.final);
-      expect(final.length).toBe(ids[1]!.budget!.exceeded ? 1 : 0);
-      expect(final.every((stage) => stage.sql === ids[0]!.sql && stage.budget === undefined)).toBe(
-        true,
-      );
-      expect(formatExplain(report)).toContain("stopped at its 1 ms budget");
-    });
-  });
-
-  describe("explain takes the path query takes", () => {
+  describe("a search chosen by its probe", () => {
     const searchRequest = (
       count: "none" | "capped" | "exact",
+      value = "ref-29999",
       extra: Partial<QueryRequestInput> = {},
     ) =>
       pageRequest({
         pagination: { mode: "offset", pageIndex: 1, pageSize: 25, count },
-        search: { value: "ref-29999", fields: ["reference", "customer.name"] },
+        search: { value, fields: ["reference", "customer.name"] },
         ...extra,
       });
-    const resourceWith = (planBudget: number) =>
-      fixture.engine.defineResource("orders", {
-        relations: { customer: true },
-        query: {
-          pagination: { modes: ["offset"] },
-          search: { allowed: ["reference", "customer.name"], planBudget },
-        },
-      });
+    const exactAllowed = fixture.engine.defineResource("orders", {
+      relations: { customer: true },
+      query: {
+        pagination: { maxCount: "exact", modes: ["offset"] },
+        facets: { allowed: ["status"] },
+        search: { allowed: ["reference", "customer.name"] },
+      },
+    });
     const compared = new Set(["ids", "count", "facets", "summary"]);
-    const ranBy = async (
-      resource: { query: typeof ordersResource.query },
-      request: QueryRequestInput,
-    ) => {
+    const ranBy = async (request: QueryRequestInput) => {
       fixture.events.length = 0;
-      await resource.query({ request });
+      await exactAllowed.query({ request });
       return fixture.events
         .filter((event) => compared.has(event.stage))
-        .map((event) => `${event.stage}: ${event.sql}`)
-        .toSorted();
+        .map((event) => `${event.stage}: ${event.sql}`);
     };
 
-    for (const [outcome, budget] of [
-      ["fits its budget", 60_000],
-      ["runs over its budget", 1],
+    it("lists the probe and both page plans without running anything", async () => {
+      const report = await exactAllowed.explain({ request: searchRequest("none") });
+      expect(report.stages.map((stage) => [stage.stage, stage.search, stage.label])).toEqual([
+        [
+          "count",
+          "probe",
+          "search probe; counts the matches through the trigram indexes, up to 10,001",
+        ],
+        ["ids", "indexed", "indexed plan; runs when the probe finds at most 10,000 matches"],
+        ["ids", "ordinary", "ordinary plan; runs when the probe finds more than 10,000 matches"],
+      ]);
+      expect(report.notes.join("\n")).toContain(
+        "search: a probe counts the matches through the trigram indexes, up to 10,001",
+      );
+      expect(report.stages.every((stage) => stage.ms === undefined)).toBe(true);
+    });
+
+    for (const [value, plan] of [
+      ["ref-29999", "indexed"],
+      ["ref", "ordinary"],
     ] as const) {
       for (const count of ["none", "capped", "exact"] as const) {
-        it(`${count} count, the ordinary plan ${outcome}`, async () => {
-          const resource = resourceWith(budget);
-          const request = searchRequest(count);
-          const ran = await ranBy(resource, request);
-          const report = await resource.explain({ request, analyze: true });
-          expect(report.stages.map((stage) => `${stage.stage}: ${stage.sql}`).toSorted()).toEqual(
-            ran,
+        it(`${value}, ${count} count: analyze runs what query runs, the page on the ${plan} plan`, async () => {
+          const request = searchRequest(count, value);
+          const ran = await ranBy(request);
+          const report = await exactAllowed.explain({ request, analyze: true });
+          // the same statements, in the same order
+          expect(report.stages.map((stage) => `${stage.stage}: ${stage.sql}`)).toEqual(ran);
+          const page = report.stages.filter((stage) => stage.stage === "ids");
+          expect(page.map((stage) => stage.search)).toEqual([plan]);
+          expect(report.stages[0]!.search).toBe("probe");
+          expect(report.notes.join("\n")).toContain(
+            plan === "indexed" ? "sorts them all (indexed plan)" : "walks the sort index",
           );
-          const attempts = report.stages.map((stage) => stage.attempt).filter(Boolean);
-          // Exact counts decide the plan up front; the others run budgeted attempts.
-          expect(attempts.length > 0).toBe(count !== "exact");
         });
       }
     }
 
-    describe("a capped count steers the page", () => {
-      const kinds = (sqls: string[]) =>
-        sqls.map((statement) => (statement.includes(" union ") ? "indexed" : "ordinary"));
-      for (const [term, outcome, pageFirst] of [
-        ["ref-29999", "comes back under its cap", "indexed"],
-        ["ref", "hits its cap", "ordinary"],
-      ] as const) {
-        it(`${term}: the count ${outcome}, the page starts on the ${pageFirst} plan`, async () => {
-          const resource = fixture.engine.defineResource("orders", {
-            relations: { customer: true },
-            query: {
-              pagination: { modes: ["offset"], countCap: 1_000 },
-              // roomy, so no attempt runs over and both runs take the same attempts
-              search: { allowed: ["reference", "customer.name"], planBudget: 60_000 },
-            },
-          });
-          const request = pageRequest({
-            pagination: { mode: "offset", pageIndex: 1, pageSize: 25, count: "capped" },
-            search: { value: term, fields: ["reference", "customer.name"] },
-          });
-          fixture.events.length = 0;
-          const result = await resource.query({ request });
-          const ran = fixture.events.filter(
-            (event) => event.stage === "count" || event.stage === "ids",
-          );
-          const report = await resource.explain({ request, analyze: true });
-          const listed = report.stages.filter(
-            (stage) => stage.stage === "count" || stage.stage === "ids",
-          );
-          // the same statements, in the same order, on the same plans
-          expect(listed.map((stage) => `${stage.stage}: ${stage.sql}`)).toEqual(
-            ran.map((event) => `${event.stage}: ${event.sql}`),
-          );
-          expect(listed.map((stage) => `${stage.stage} ${kinds([stage.sql])[0]}`)).toEqual(
-            ran.map((event) => `${event.stage} ${kinds([event.sql])[0]}`),
-          );
-          // and the page began where the count says it should
-          const page = ran.filter((event) => event.stage === "ids");
-          expect(kinds(page.map((event) => event.sql))[0]).toBe(pageFirst);
-          expect((result.pageInfo as { exact?: boolean }).exact).toBe(pageFirst === "indexed");
-          expect(report.notes.join("\n")).toContain(
-            pageFirst === "indexed"
-              ? "the count came back under its cap"
-              : "the count hit its cap, so the page starts on the ordinary plan",
-          );
-          const firstPage = listed.find((stage) => stage.stage === "ids")!;
-          expect(firstPage.attempt).toBe(pageFirst);
-          expect(firstPage.label).toBe(
-            pageFirst === "indexed"
-              ? "page · count under cap: 1st attempt, 240000 ms, indexed plan"
-              : "page · count at cap: 1st attempt, 60000 ms, ordinary plan",
-          );
-          expect(firstPage.countOutcome).toBe(pageFirst === "indexed" ? "under cap" : "at cap");
-        });
-      }
-    });
-
-    it("lists every path without analyze, one role per row, in the order the request runs them", async () => {
-      const report = await resourceWith(25).explain({ request: searchRequest("capped") });
-      expect(report.stages.map((stage) => stage.label)).toEqual([
-        "count: 1st attempt, 25 ms, ordinary plan",
-        "count: 2nd attempt, 100 ms, indexed plan",
-        "count: 3rd attempt, no budget, ordinary plan",
-        "page · count at cap: 1st attempt, 25 ms, ordinary plan",
-        "page · count at cap: 2nd attempt, 100 ms, indexed plan",
-        "page · count at cap: 3rd attempt, no budget, ordinary plan",
-        "page · count under cap: 1st attempt, 100 ms, indexed plan",
-        "page · count under cap: 2nd attempt, no budget, ordinary plan",
-      ]);
-      // a statement that appears under two roles is explained once: the repeat has no warnings
-      const repeats = report.stages.filter((stage) =>
-        stage.summary.startsWith("the statement of an earlier row"),
-      );
-      expect(repeats.every((stage) => stage.warnings.length === 0)).toBe(true);
-      expect(repeats.length).toBeGreaterThan(0);
-      const printed = formatExplain(report);
-      expect(printed).toContain("page · count under cap: 1st attempt, 100 ms, indexed plan");
-    });
-
-    it("runs facets once, on the ordinary plan, whichever attempt the count takes", async () => {
-      // The default budget: a rare term's count sits near it, so the two runs can take different
-      // attempts. Facets never depend on that, and the matrix above pins the attempts themselves.
-      const request = searchRequest("capped", { facets: [{ key: "status" }] });
-      fixture.events.length = 0;
-      await ordersResource.query({ request });
-      const ran = fixture.events.filter((event) =>
-        ["count", "ids", "facets"].includes(event.stage),
-      );
+    it("runs facets once, on the ordinary plan, after the probe", async () => {
+      const request = searchRequest("capped", "ref-29999", { facets: [{ key: "status" }] });
+      const ran = await ranBy(request);
       fixture.statements.length = 0;
-      const report = await ordersResource.explain({ request, analyze: true });
-      const kinds = (items: Array<{ stage: string; sql: string }>) =>
-        items
-          .filter((item) => item.stage !== "facets")
-          .map((item) => `${item.stage} ${item.sql.includes(" union ") ? "indexed" : "ordinary"}`);
-      const samePath = kinds(ran).join() === kinds(report.stages).join();
-      const listing = (items: Array<{ stage: string; sql: string }>) =>
-        items.map((item) => `${item.stage}: ${item.sql}`).toSorted();
-      expect(listing(samePath ? report.stages : ran)).toEqual(listing(ran));
+      const report = await exactAllowed.explain({ request, analyze: true });
+      expect(report.stages.map((stage) => `${stage.stage}: ${stage.sql}`)).toEqual(ran);
       const facets = report.stages.filter((stage) => stage.stage === "facets");
-      expect(facets.map((stage) => stage.sql)).toEqual(
-        ran.filter((event) => event.stage === "facets").map((event) => event.sql),
-      );
       expect(facets).toHaveLength(1);
-      expect(facets[0]!.attempt).toBeUndefined();
-      expect(facets[0]!.budget).toBeUndefined();
-      expect(facets[0]!.warnings.every((warning) => warning.basis === "measured")).toBe(true);
+      expect(facets[0]!.search).toBeUndefined();
+      expect(facets[0]!.sql.includes(" union ")).toBe(false);
       // Every stage is one EXPLAIN ANALYZE: no statement runs twice for the report.
       const analyzed = fixture.statements.filter((statement) =>
         statement.startsWith("explain (analyze"),
       );
       expect(analyzed).toHaveLength(report.stages.length);
-      for (const stage of report.stages) {
-        expect(analyzed.filter((statement) => statement.includes(stage.sql))).toHaveLength(
-          report.stages.filter((other) => other.sql === stage.sql).length,
-        );
-      }
     });
 
-    it("caps the attempts to the connection's timeout and fails on the rerun, as query does", async () => {
-      // One connection, warmed up, then given a 10 ms timeout: both budgeted attempts are capped
-      // to it, and the ordinary plan run again with no budget is cancelled by the connection.
+    it("fails where query fails when the connection's own statement_timeout cancels it", async () => {
       const limited = new Pool({ connectionString: fixture.connectionString, max: 1 });
       try {
         const engine = createQueryEngine({
@@ -567,28 +419,16 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
         const resource = engine.defineResource("orders", {
           relations: { customer: true },
           query: {
-            pagination: { modes: ["offset"] },
-            search: { allowed: ["reference", "customer.name"], planBudget: 60_000 },
+            pagination: { maxCount: "exact", modes: ["offset"] },
+            search: { allowed: ["reference", "customer.name"] },
           },
         });
-        // A common term sorted through a relation is slow on both plans, by far more than 10 ms.
-        const request = searchRequest("none", {
-          search: { value: "ref", fields: ["reference", "customer.name"] },
+        // A common term sorted through a relation is slow, by far more than 10 ms.
+        const request = searchRequest("none", "ref", {
           sorting: [{ key: "customer.name", dir: "asc" }],
         });
-        await resource
-          .query({
-            request: { ...request, pagination: { ...request.pagination!, count: "none" } },
-            // a warm-up that the timeout below does not reach
-          })
-          .catch(() => undefined);
+        await resource.query({ request }).catch(() => undefined);
         await limited.query("set statement_timeout = 10");
-        const plain = await resource.explain({ request });
-        expect(plain.notes.join("\n")).toContain(
-          "the connection's statement_timeout (10 ms) is below the 60000 ms plan budget",
-        );
-        // Both attempts are capped to the connection's 10 ms and run over; the ordinary plan then
-        // runs again with no budget and the connection cancels it. explain ends where query ends.
         for (const run of [
           () => resource.explain({ request, analyze: true }),
           () => resource.query({ request }),
@@ -599,38 +439,12 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
         await limited.end();
       }
     });
-
-    it("runs the ordinary attempt under the smaller of the budget and the connection's timeout", async () => {
-      const limited = new Pool({
-        connectionString: fixture.connectionString,
-        max: 2,
-        statement_timeout: 5_000,
-      });
-      try {
-        const engine = createQueryEngine({
-          db: drizzle({ client: limited, relations: fixture.relationsGraph }),
-          schema: fixture.schema,
-          relations: fixture.relationsGraph,
-        });
-        const resource = engine.defineResource("orders", {
-          relations: { customer: true },
-          query: {
-            pagination: { modes: ["offset"] },
-            search: { allowed: ["reference", "customer.name"], planBudget: 60_000 },
-          },
-        });
-        const report = await resource.explain({ request: searchRequest("none"), analyze: true });
-        expect(report.stages[0]!.budget).toEqual({ ms: 5_000, exceeded: false });
-      } finally {
-        await limited.end();
-      }
-    });
   });
 
   describe('with facets.whenCapped: "skip"', () => {
     const skipping = fixture.engine.defineResource("orders", {
       query: {
-        pagination: { modes: ["offset"], countCap: 100 },
+        pagination: { maxCount: "exact", modes: ["offset"], countCap: 100 },
         facets: { allowed: ["status", "region"], whenCapped: "skip" },
       },
     });
@@ -682,7 +496,7 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
   });
 
   describe("a count of 0", () => {
-    for (const count of ["exact", "capped"] as const) {
+    for (const count of ["exact", "capped", "none"] as const) {
       it(`${count}: query returns before the page, and so does analyze`, async () => {
         const request = pageRequest({
           pagination: { mode: "offset", pageIndex: 1, pageSize: 25, count },
@@ -690,7 +504,11 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
         });
         fixture.events.length = 0;
         const result = await ordersResource.query({ request });
-        expect((result.pageInfo as { rowCount: number }).rowCount).toBe(0);
+        expect(result.rows).toEqual([]);
+        // With no count asked, the search probe is the count that finds 0.
+        expect((result.pageInfo as { rowCount: number | null }).rowCount).toBe(
+          count === "none" ? null : 0,
+        );
         expect(fixture.events.some((event) => event.stage === "ids")).toBe(false);
         const report = await ordersResource.explain({ request, analyze: true });
         expect(report.stages.some((stage) => stage.stage === "ids")).toBe(false);
@@ -703,60 +521,6 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
         expect(plain.stages.some((stage) => stage.stage === "ids")).toBe(true);
       });
     }
-  });
-
-  describe("query.timeouts", () => {
-    const timed = (timeouts: { count?: number; facets?: number }) =>
-      fixture.engine.defineResource("orders", {
-        relations: { customer: true },
-        query: {
-          pagination: { modes: ["offset"] },
-          facets: { allowed: ["status", "region"] },
-          search: { allowed: ["reference", "customer.name"] },
-          timeouts,
-        },
-      });
-
-    it("shows a count that query would time out, and the page after it", async () => {
-      const resource = timed({ count: 2 });
-      const request = pageRequest();
-      fixture.events.length = 0;
-      const result = await resource.query({ request });
-      expect(result.pageInfo).toMatchObject({ count: "none", reason: "timeout" });
-      const report = await resource.explain({ request, analyze: true });
-      const count = report.stages.find((stage) => stage.stage === "count")!;
-      expect(count.timeout).toEqual({ ms: 2, exceeded: true });
-      expect(count.summary).toMatch(/^stopped at query\.timeouts\.count \(2 ms\); planned: /);
-      expect(report.stages.some((stage) => stage.stage === "ids")).toBe(true);
-      const plain = await resource.explain({ request });
-      expect(plain.notes.join("\n")).toContain("query.timeouts (count 2 ms) apply when");
-    });
-
-    it("caps a search count's attempts to the timeout, then takes the per-statement page path", async () => {
-      const resource = timed({ count: 2 });
-      const request = pageRequest({
-        pagination: { mode: "offset", pageIndex: 1, pageSize: 25, count: "capped" },
-        search: { value: "ref-29999", fields: ["reference", "customer.name"] },
-      });
-      fixture.events.length = 0;
-      const result = await resource.query({ request });
-      expect(result.pageInfo).toMatchObject({ count: "none", reason: "timeout" });
-      const report = await resource.explain({ request, analyze: true });
-      const counts = report.stages.filter((stage) => stage.stage === "count");
-      expect(counts.map((stage) => stage.budget?.ms ?? stage.timeout?.ms)).toEqual([2, 2, 2]);
-      expect(counts.at(-1)).toMatchObject({ final: true, timeout: { ms: 2, exceeded: true } });
-      // a count that timed out steers nothing: the page runs its own attempts
-      const pageRows = report.stages.filter((stage) => stage.stage === "ids");
-      expect(pageRows.every((stage) => stage.countOutcome === undefined)).toBe(true);
-      expect(pageRows[0]!.label).toMatch(/^page: 1st attempt, 25 ms, ordinary plan$/);
-      const ran = fixture.events
-        .filter((event) => event.stage === "ids")
-        .map((event) => (event.sql.includes(" union ") ? "indexed" : "ordinary"));
-      expect(ran[0]).toBe("ordinary");
-      expect(report.notes.join("\n")).toContain(
-        "the count timed out, so the page takes the per-statement path",
-      );
-    });
   });
 
   it("advises a trigram index for a substring filter, and the advised index clears the walk", async () => {
@@ -785,7 +549,7 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
     }
   });
 
-  it("explains inside a caller's transaction, without the search budget, and leaves it usable", async () => {
+  it("explains inside a caller's transaction with the same probe, and leaves it usable", async () => {
     const request = pageRequest({
       pagination: noCount,
       search: { value: "ref-29999", fields: ["reference", "customer.name"] },
@@ -797,10 +561,7 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
       return explained;
     });
     expect(report.stages.filter((stage) => stage.stage === "ids")).toHaveLength(1);
-    expect(report.stages[0]!.attempt).toBeUndefined();
-    expect(report.notes.join("\n")).toContain(
-      "inside a transaction you pass, the engine chooses between the ordinary and the indexed plan by the planner's cost and applies no budget",
-    );
+    expect(report.stages[0]!.search).toBe("probe");
     expect(report.analyzed).toBe(true);
   });
 

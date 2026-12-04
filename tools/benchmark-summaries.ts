@@ -43,7 +43,10 @@ const resource = createQueryEngine({
   .withContext<{ tenant: number }>()
   .defineResource("accounts", {
     views: { list: { select: { id: true, amount: true } } },
-    query: { scope: (f, context) => f.is("tenant", context.tenant) },
+    query: {
+      pagination: { maxCount: "exact" },
+      scope: (f, context) => f.is("tenant", context.tenant),
+    },
     summary: (account) => ({ rows: count(), amount: sum(account.amount) }),
   });
 const request: QueryRequestInput = {

@@ -180,6 +180,7 @@ describe("defineResource", () => {
         },
       },
       query: {
+        pagination: { maxCount: "exact" },
         search: {
           defaults: ["fullName", "department.company.name"],
         },
@@ -209,6 +210,7 @@ describe("defineResource", () => {
         },
       },
       query: {
+        pagination: { maxCount: "exact" },
         scope: (filters, ctx) => filters.and([filters.is("department.company.country", ctx.orgId)]),
         search: {
           defaults: ["fullName", "department.company.name"],
@@ -273,6 +275,7 @@ describe("defineResource", () => {
     });
     const resource = engine.defineResource("employees", {
       query: {
+        pagination: { maxCount: "exact" },
         search: {
           defaults: ["fullName"],
         },
@@ -343,7 +346,7 @@ describe("defineResource", () => {
       },
       query: {
         scope: (filters, context) => filters.is("department.company.country", context.country),
-        pagination: { modes: ["cursor"] },
+        pagination: { maxCount: "exact", modes: ["cursor"] },
         defaults: { pagination: { mode: "cursor" } },
       },
       strategy: {
@@ -406,6 +409,7 @@ describe("defineResource", () => {
     };
     const engine = createQueryEngine({ db, schema, relations });
     const resource = engine.defineResource("employees", {
+      query: { pagination: { maxCount: "exact" } },
       relations: {
         department: { with: { company: true } },
         employeeSkills: { with: { skill: true } },
@@ -464,6 +468,7 @@ describe("defineResource", () => {
       relations,
     });
     const resource = engine.defineResource("employees", {
+      query: { pagination: { maxCount: "exact" } },
       relations: { department: { with: { company: true } } },
       hydration: {
         profiles: {
@@ -498,6 +503,7 @@ describe("defineResource", () => {
 
     expect(() =>
       engine.defineResource("employees", {
+        query: { pagination: { maxCount: "exact" } },
         relations: { department: true },
         hydration: {
           profiles: {
@@ -508,6 +514,7 @@ describe("defineResource", () => {
     ).toThrow('Unknown hydration relation "invalid.employeeSkills"');
 
     const resource = engine.defineResource("employees", {
+      query: { pagination: { maxCount: "exact" } },
       relations: { department: true },
       strategy: {
         query: async () => ({ rows: [], pageInfo: exactOffsetPageInfo(0) }),
@@ -535,6 +542,7 @@ describe("defineResource", () => {
     });
 
     const resource = engine.defineResource("employees", {
+      query: { pagination: { maxCount: "exact" } },
       strategy: {
         facets: async ({ facets }) => ({
           facets: facets.map((facet) => ({
@@ -636,6 +644,7 @@ describe("defineResource", () => {
     });
 
     const resource = engine.defineResource("employees", {
+      query: { pagination: { maxCount: "exact" } },
       relations: {
         department: {
           with: {
@@ -703,14 +712,12 @@ describe("defineResource", () => {
 
     const resource = engine.defineResource("employees", {
       query: {
+        pagination: { maxCount: "exact" },
         sort: {
           defaults: [{ key: "id", dir: "desc" }],
         },
         defaults: {
-          pagination: {
-            pageIndex: 3,
-            pageSize: 10,
-          },
+          pagination: { pageIndex: 3, pageSize: 10 },
         },
       },
       strategy: {
@@ -753,6 +760,7 @@ describe("defineResource", () => {
       schema,
       relations,
     }).defineResource("employees", {
+      query: { pagination: { maxCount: "exact" } },
       strategy: {
         ids: async ({ request }) => {
           capturedRequest = request;
@@ -782,7 +790,7 @@ describe("defineResource", () => {
       relations,
     }).defineResource("employees", {
       query: {
-        pagination: { modes: ["offset", "cursor"] },
+        pagination: { maxCount: "exact", modes: ["offset", "cursor"] },
         sort: { defaults: [{ key: "fullName", dir: "desc" }] },
       },
       strategy: {
@@ -842,6 +850,7 @@ describe("defineResource", () => {
       schema,
       relations,
     }).defineResource("employees", {
+      query: { pagination: { maxCount: "exact" } },
       strategy: {
         query: async () => ({ rows: [], pageInfo: exactOffsetPageInfo(0) }),
       },
@@ -873,6 +882,7 @@ describe("defineResource", () => {
     });
 
     const resource = engine.defineResource("employees", {
+      query: { pagination: { maxCount: "exact" } },
       relations: {
         department: {
           with: {
@@ -953,6 +963,7 @@ describe("defineResource", () => {
 
     const resource = engine.defineResource("employees", {
       query: {
+        pagination: { maxCount: "exact" },
         scope: (filters, context) => filters.is("email", context.email),
         search: {
           allowed: ["fullName", "email"],
@@ -1036,6 +1047,7 @@ describe("defineResource", () => {
       relations,
     }).defineResource("employees", {
       query: {
+        pagination: { maxCount: "exact" },
         validation: { maxPageSize: 10, maxFilterDepth: 1, maxFacetLimit: 5 },
       },
       strategy: {
@@ -1079,9 +1091,7 @@ describe("defineResource", () => {
       schema,
       relations,
     }).defineResource("employees", {
-      query: {
-        validation: { maxPageSize: 10 },
-      },
+      query: { pagination: { maxCount: "exact" }, validation: { maxPageSize: 10 } },
       strategy: {
         ids: async ({ request }) => {
           requests.push(request);
@@ -1110,7 +1120,7 @@ describe("defineResource", () => {
       db: { query: { employees: { findMany: async () => [] } } },
       schema,
       relations,
-    }).defineResource("employees", {});
+    }).defineResource("employees", { query: { pagination: { maxCount: "exact" } } });
 
     await expect(
       resource.queryIds({ request: baseRequest, execution: { maxPageSize: 0 } }),
@@ -1137,6 +1147,7 @@ describe("defineResource", () => {
     }));
 
     const resource = engine.defineResource("employees", {
+      query: { pagination: { maxCount: "exact" } },
       strategy: {
         facets: facetsStrategy,
         query: async () => ({

@@ -1,10 +1,6 @@
 import { sql } from "drizzle-orm";
-import {
-  isCallerTransaction,
-  isPostgresDatabase,
-  parseDurationMilliseconds,
-  runTimed,
-} from "./postgres.js";
+import { indexedSearchPageRows, probeLimit } from "./contracts.js";
+import { isPostgresDatabase } from "./postgres.js";
 import { cloneShape, describeRequestShape, statementText } from "./observe.js";
 import type { CapturedStatement, QueryEvent, RequestShape } from "./observe.js";
 import type { QueryEngineDb, QueryRequest } from "./types.js";
@@ -55,20 +51,12 @@ export interface ExplainStage {
   /** PostgreSQL's plan: the `Plan` object of `EXPLAIN (FORMAT JSON)`. */
   plan: ExplainPlanNode;
   warnings: ExplainWarning[];
-  /** A search without an exact count runs its ordinary plan first and the indexed plan as a fallback. */
-  attempt?: "ordinary" | "indexed";
-  /** With `analyze`, the budget the attempt ran under and whether it ran over. */
-  budget?: { ms: number; exceeded: boolean };
-  /** The ordinary plan run again with no budget, after the attempts before it ran over. */
-  final?: boolean;
-  /** Which attempt of its statement this row is: 1, 2 or 3. */
-  attemptNumber?: number;
-  /** For a page after a capped count: the count outcome that makes this row part of the path. */
-  countOutcome?: "at cap" | "under cap";
-  /** `analyze` only: the stage's `query.timeouts` value and whether the statement ran over it. */
-  timeout?: { ms: number; exceeded: boolean };
-  /** `analyze` only: the statement would fail, and why. */
-  failure?: string;
+  /**
+   * A search over trigram-indexed columns: `probe` counts its matches through the indexes, and
+   * `indexed` and `ordinary` are the two plans the probe chooses between. Without `analyze` both
+   * are listed; with it, only the one query runs.
+   */
+  search?: "probe" | "indexed" | "ordinary";
 }
 
 export interface ExplainReport {
@@ -803,8 +791,6 @@ export interface ExplainRun {
   planning: QueryEvent[];
   analyze: boolean;
   countCap: number;
-  /** The resource's `query.timeouts`, in milliseconds. */
-  timeouts?: { count?: number; facets?: number; summary?: number };
   facetSplitAbove: number;
   allowsCursor: boolean;
   relationSorts: readonly string[];
@@ -820,26 +806,12 @@ interface Explained {
   executionTime?: number;
   /** The plan carries measurements. */
   measured: boolean;
-  /** The attempt ran over the budget the engine gave it. */
-  exceeded?: boolean;
-  /** The attempt would fail: the connection cancels it before its budget. */
-  failure?: string;
-  /** The budget the attempt ran under, after the connection's own `statement_timeout`. */
-  budgetMs?: number;
-  /** The ordinary plan again, with no budget, after the attempts before it ran over. */
-  final?: boolean;
-  /** Which attempt of its statement this row is, and for a page, which count outcome selects it. */
-  role?: { nth: number; outcome?: "at cap" | "under cap" };
-  /** The stage's `query.timeouts` value, under analyze. */
-  timeout?: { ms: number; exceeded: boolean };
-  /** Same statement as an earlier row: its warnings are not repeated. */
-  duplicate?: boolean;
 }
 
 /** How a count that was measured under `analyze` came out. */
 interface CountOutcome {
   counted: number;
-  /** A capped count under its cap is exact: the page then starts on the indexed plan. */
+  /** The count is within `countCap`. */
   underCap: boolean;
   /** `counted` was summed from per-loop rounded rows, so a 0 may hide a few matches. */
   approximate: boolean;
@@ -855,82 +827,35 @@ export async function explainCaptured(run: ExplainRun): Promise<ExplainReport> {
   }
   const inStages = (entry: CapturedStatement): entry is Entry => entry.stage in stageOrder;
   const captured = run.captured.filter(inStages);
-  const budgeted = (entry: Entry) => entry.attempt !== undefined && entry.budget !== undefined;
   // Stages come in the order the request runs them: the page's ids last, a count before them.
   const rank = new Map<ExplainStageName, number>();
   for (const entry of captured) if (!rank.has(entry.stage)) rank.set(entry.stage, rank.size);
   const statements = captured.toSorted(
     (left, right) => rank.get(left.stage)! - rank.get(right.stage)!,
   );
-  // The count and the page of a search without an exact count each have their own attempts.
-  const attemptAt = (stage: ExplainStageName, attempt: "ordinary" | "indexed") =>
-    statements.findIndex((e) => e.stage === stage && e.attempt === attempt && budgeted(e));
-  // A capped count steers the page that follows it.
-  // An estimated count over a search across tables falls back to a capped one.
-  const informed =
-    run.request.pagination.count === "capped" ||
-    (run.request.pagination.count === "estimated" && attemptAt("count", "ordinary") >= 0);
-  // `query` sets no timeouts inside a transaction the caller passed in.
-  const timeouts = isCallerTransaction(database) ? {} : (run.timeouts ?? {});
+  const probeAt = statements.findIndex((entry) => entry.search === "probe");
+  const probeRows = probeLimit(run.request.pagination.count, run.countCap);
 
   const plainPrefix = sql`explain (verbose, format json)`;
   const analyzePrefix = sql`explain (analyze, buffers, verbose, format json)`;
 
-  /**
-   * A budgeted attempt runs as the engine runs it: `runTimed` is the engine's own clock and
-   * timeout. A cancel after the budget is the budget running out; a cancel before it is the
-   * connection's own timeout, which the engine does not catch, so query throws it.
-   */
-  async function attemptWithin(
-    db: QueryEngineDb,
-    entry: Entry,
-    budget: number,
-    options: { capToCurrent: boolean } = { capToCurrent: true },
-  ) {
-    const outcome = await runTimed(
-      db,
-      budget,
-      (timed) => (timed as any).execute(sql`${analyzePrefix} ${entry.statement}`, "objects"),
-      options,
-    );
-    if (outcome.kind === "ok") {
-      return {
-        ...parsePlan(outcome.value),
-        measured: true,
-        budgetMs: outcome.effective,
-      } as Omit<Explained, "entry">;
-    }
-    const rows = await (db as any).execute(sql`${plainPrefix} ${entry.statement}`, "objects");
-    return {
-      ...parsePlan(rows),
-      executionTime: outcome.elapsed,
-      measured: false,
-      budgetMs: outcome.effective,
-      ...(outcome.kind === "exceeded"
-        ? { exceeded: true }
-        : {
-            failure: `would fail: the connection's statement_timeout (${outcome.effective} ms) cancels it before its ${budget} ms budget, so query throws the cancel error`,
-          }),
-    } as Omit<Explained, "entry">;
-  }
-
   async function explainAll(db: QueryEngineDb) {
     const results: Explained[] = statements.map((entry) => ({ entry, measured: false }));
-    /** The ordinary plan run again with no budget, after the indexed plan of the same statement. */
-    const finals = new Map<number, Explained>();
-    let failed = false;
+    const ran = new Set<number>();
     let countOutcome: CountOutcome | undefined;
     let facetsSkipped: { counted: number } | undefined;
-    let countTimedOut = false;
-    // Which attempt each budgeted statement ended on, for the notes.
-    const kept = new Map<
-      ExplainStageName,
-      "ordinary" | "indexed" | "final" | "failed" | "timeout"
-    >();
-    let pageFirst: "ordinary" | "indexed" | undefined;
+    let probeFound: number | undefined;
 
+    const one = async (index: number) => {
+      const rows = await (db as any).execute(
+        sql`${analyze ? analyzePrefix : plainPrefix} ${statements[index]!.statement}`,
+        "objects",
+      );
+      Object.assign(results[index]!, parsePlan(rows), { measured: analyze });
+      ran.add(index);
+    };
     const decide = (result: Explained | undefined) => {
-      if (!result?.plan || result.exceeded || result.timeout?.exceeded) return;
+      if (!result?.plan) return;
       const measured = measuredCount(result.plan);
       if (measured === undefined) return;
       const counted = measured.rows;
@@ -941,200 +866,58 @@ export async function explainCaptured(run: ExplainRun): Promise<ExplainReport> {
       };
       if (run.skipsFacetsAboveCap && !countOutcome.underCap) facetsSkipped = { counted };
     };
+    /** Whether query runs this statement, once the probe has been measured. */
+    const selected = (entry: Entry) => {
+      if (probeFound === undefined || entry.search === undefined || entry.search === "probe")
+        return true;
+      // The exact count of a search runs only when the probe stopped at its limit.
+      if (entry.stage === "count") return probeFound >= probeRows;
+      return entry.search === (probeFound <= indexedSearchPageRows ? "indexed" : "ordinary");
+    };
+
+    if (!analyze) {
+      for (const index of statements.keys()) await one(index);
+      return { rows: results, countOutcome, facetsSkipped, probeFound, pageSkipped: false };
+    }
+    // The probe first: it decides the count, the page plan and the facets. Then the rest, in
+    // run order, the page last.
+    if (probeAt >= 0) {
+      await one(probeAt);
+      decide(results[probeAt]);
+      probeFound = countOutcome?.counted;
+    }
+    for (const [index, entry] of statements.entries()) {
+      if (index === probeAt || entry.stage === "ids" || !selected(entry)) continue;
+      if (facetsSkipped && entry.stage === "facets") continue;
+      await one(index);
+      if (entry.stage === "count") decide(results[index]);
+    }
     /**
      * The page does not run when the count is exactly 0: query returns before it. A 0 read
      * from a parallel plan may be a rounded 1 or 2, so the page is kept then.
      */
-    const pageSkipped = () => countOutcome?.counted === 0 && !countOutcome.approximate;
-
-    /** One statement's attempts, in the order the engine tries them. */
-    async function sequence(
-      stage: ExplainStageName,
-      first: "ordinary" | "indexed",
-      outcome?: "at cap" | "under cap",
-    ) {
-      const ordinaryAt = attemptAt(stage, "ordinary");
-      const indexedAt = attemptAt(stage, "indexed");
-      const stageTimeout = stage === "count" ? timeouts.count : undefined;
-      const tried: Array<[number, "ordinary" | "indexed"]> = [];
-      if (first === "ordinary" && ordinaryAt >= 0) tried.push([ordinaryAt, "ordinary"]);
-      if (indexedAt >= 0) tried.push([indexedAt, "indexed"]);
-      let nth = 0;
-      for (const [at, kind] of tried) {
-        nth += 1;
-        const entry = statements[at]!;
-        // `query.timeouts` caps each attempt, as the connection's own timeout does.
-        const budget = Math.min(entry.budget!, stageTimeout ?? Number.POSITIVE_INFINITY);
-        const attempt = await attemptWithin(db, entry, budget);
-        results[at] = { entry, ...attempt, role: { nth, outcome } };
-        if (attempt.failure) {
-          failed = true;
-          kept.set(stage, "failed");
-          return results[at];
-        }
-        if (!attempt.exceeded) {
-          kept.set(stage, kind);
-          return results[at];
-        }
-      }
-      const entry = statements[ordinaryAt]!;
-      nth += 1;
-      let final: Explained;
-      if (stageTimeout !== undefined) {
-        // The ordinary plan with no budget still runs under the stage's timeout.
-        const attempt = await attemptWithin(db, entry, stageTimeout, { capToCurrent: false });
-        final = {
-          entry,
-          ...attempt,
-          final: true,
-          role: { nth, outcome },
-          timeout: { ms: stageTimeout, exceeded: attempt.exceeded === true },
-        };
-        if (attempt.failure) {
-          failed = true;
-          kept.set(stage, "failed");
-        } else if (attempt.exceeded) {
-          countTimedOut = true;
-          kept.set(stage, "timeout");
-        } else kept.set(stage, "final");
-      } else {
-        const rows = await (db as any).execute(sql`${analyzePrefix} ${entry.statement}`, "objects");
-        final = { entry, ...parsePlan(rows), measured: true, final: true, role: { nth, outcome } };
-        kept.set(stage, "final");
-      }
-      finals.set(indexedAt >= 0 ? indexedAt : ordinaryAt, final);
-      return final;
-    }
-
-    /** A statement that is not budgeted: it runs plain, under its stage's `query.timeouts`. */
-    const plainOne = async (index: number) => {
-      const entry = statements[index]!;
-      const stageTimeout =
-        analyze && entry.stage !== "ids"
-          ? timeouts[entry.stage as "count" | "facets" | "summary"]
-          : undefined;
-      if (stageTimeout !== undefined) {
-        const attempt = await attemptWithin(db, entry, stageTimeout, { capToCurrent: false });
-        Object.assign(results[index]!, attempt, {
-          timeout: { ms: stageTimeout, exceeded: attempt.exceeded === true },
-        });
-        if (attempt.failure) failed = true;
-        if (attempt.exceeded && entry.stage === "count") countTimedOut = true;
-        return;
-      }
-      const rows = await (db as any).execute(
-        sql`${analyze ? analyzePrefix : plainPrefix} ${entry.statement}`,
-        "objects",
-      );
-      Object.assign(results[index]!, parsePlan(rows), { measured: analyze });
-    };
-
-    if (!analyze) {
-      for (const index of statements.keys()) await plainOne(index);
-      // Without the count's value, every path the page can take is listed, one role per row.
-      const rows: Explained[] = [];
-      const shown = new Set<string>();
+    const pageSkipped = countOutcome?.counted === 0 && !countOutcome.approximate;
+    if (!pageSkipped) {
       for (const [index, entry] of statements.entries()) {
-        if (!budgeted(entry)) {
-          rows.push(results[index]!);
-          continue;
-        }
-        if (entry.attempt === "indexed") continue;
-        const stage = entry.stage;
-        const ordinary = results[index]!;
-        const indexed = results[attemptAt(stage, "indexed")]!;
-        const paths: Array<{
-          outcome?: "at cap" | "under cap";
-          order: Array<"ordinary" | "indexed" | "final">;
-        }> =
-          stage === "ids" && informed
-            ? [
-                { outcome: "at cap", order: ["ordinary", "indexed", "final"] },
-                { outcome: "under cap", order: ["indexed", "final"] },
-              ]
-            : [{ order: ["ordinary", "indexed", "final"] }];
-        for (const path of paths) {
-          for (const [position, kind] of path.order.entries()) {
-            const source = kind === "indexed" ? indexed : ordinary;
-            const key = `${stage}:${kind === "indexed" ? "indexed" : "ordinary"}`;
-            rows.push({
-              ...source,
-              final: kind === "final",
-              role: { nth: position + 1, outcome: path.outcome },
-              duplicate: shown.has(key),
-            });
-            shown.add(key);
-          }
-        }
+        if (entry.stage === "ids" && selected(entry)) await one(index);
       }
-      return {
-        rows,
-        kept,
-        countOutcome,
-        facetsSkipped,
-        pageFirst,
-        countTimedOut,
-        pageSkipped: false,
-      };
     }
-    // The count first: it decides the facets and the page. Then the rest, in run order.
-    if (attemptAt("count", "ordinary") >= 0) {
-      decide(await sequence("count", "ordinary"));
-    }
-    for (const [index, entry] of statements.entries()) {
-      if (failed) break;
-      if (budgeted(entry) || entry.stage === "ids") continue;
-      if (facetsSkipped && entry.stage === "facets") continue;
-      await plainOne(index);
-      if (entry.stage === "count") decide(results[index]);
-    }
-    const skipPage = pageSkipped();
-    if (!failed && !skipPage && attemptAt("ids", "ordinary") >= 0) {
-      // A capped count that came back under its cap is exact and small: the indexed plan reads at
-      // most that many matches. One that hit the cap says the matches are common. A count that
-      // timed out, or an estimated one, steers nothing.
-      pageFirst = informed && countOutcome?.underCap ? "indexed" : "ordinary";
-      await sequence(
-        "ids",
-        pageFirst,
-        informed && countOutcome ? (countOutcome.underCap ? "under cap" : "at cap") : undefined,
-      );
-    }
-    for (const [index, entry] of statements.entries()) {
-      if (failed || skipPage) break;
-      if (entry.stage === "ids" && !budgeted(entry)) await plainOne(index);
-    }
-    const rows = results.flatMap((result, index) => {
-      const final = finals.get(index);
-      return final ? [result, final] : [result];
-    });
     return {
-      rows,
-      kept,
+      rows: results.filter((_, index) => ran.has(index)),
       countOutcome,
       facetsSkipped,
-      pageFirst,
-      countTimedOut,
-      pageSkipped: skipPage,
+      probeFound,
+      pageSkipped,
     };
   }
 
-  let explained: Explained[] = [];
-  let kept = new Map<ExplainStageName, "ordinary" | "indexed" | "final" | "failed" | "timeout">();
-  let countOutcome: CountOutcome | undefined;
-  let facetsSkipped: { counted: number } | undefined;
-  let countTimedOut = false;
-  let pageSkipped = false;
-  const assemble = (done: Awaited<ReturnType<typeof explainAll>>) => {
-    explained = done.rows;
-    ({ kept, countOutcome, facetsSkipped, countTimedOut, pageSkipped } = done);
-  };
+  let done: Awaited<ReturnType<typeof explainAll>> | undefined;
   if (analyze) {
     // EXPLAIN ANALYZE runs the statements for real: do it where nothing can be kept.
     try {
       await (database as any).transaction(
         async (transaction: QueryEngineDb) => {
-          assemble(await explainAll(transaction));
+          done = await explainAll(transaction);
           throw rollback;
         },
         { accessMode: "read only" },
@@ -1143,8 +926,9 @@ export async function explainCaptured(run: ExplainRun): Promise<ExplainReport> {
       if (error !== rollback) throw error;
     }
   } else {
-    assemble(await explainAll(database));
+    done = await explainAll(database);
   }
+  const { rows: explained, facetsSkipped, probeFound, pageSkipped } = done!;
   const ran = explained.filter(
     (result): result is Explained & { plan: Node } => result.plan !== undefined,
   );
@@ -1173,177 +957,70 @@ export async function explainCaptured(run: ExplainRun): Promise<ExplainReport> {
         : `facets.whenCapped is "skip", but the count stays within ${formatNumber(run.countCap)}: query runs the facets`,
     );
   }
-  const millis = (value: number | undefined) => (value === undefined ? "" : `${value} ms`);
 
-  // Reading the connection's timeout runs nothing, so a plain explain can still warn about it.
-  const firstAttempt = statements.find((e) => e.attempt === "ordinary" && budgeted(e));
-  if (!analyze && firstAttempt) {
-    try {
-      const [row] = (await (database as any).execute(
-        sql`select current_setting('statement_timeout') as value`,
-        "objects",
-      )) as Array<{ value: string }>;
-      const timeout = parseDurationMilliseconds(row?.value) ?? 0;
-      const budget = firstAttempt.budget!;
-      if (timeout > 0 && timeout < budget - Math.min(5, budget * 0.1)) {
-        notes.push(
-          `search: the connection's statement_timeout (${formatNumber(timeout)} ms) is below the ${budget} ms plan budget: the budgeted attempts are capped to it, and the ordinary plan then runs again with no budget, so a statement that needs longer than ${formatNumber(timeout)} ms fails with the cancel error`,
-        );
-      }
-    } catch {
-      // the setting only sharpens the notes
-    }
-  }
-
-  const stages = ran.map(
-    ({
-      entry,
+  const stages = ran.map(({ entry, plan, executionTime, measured }): ExplainStage => {
+    const analysis = analyzePlan({
+      stage: entry.stage,
       plan,
-      executionTime,
-      measured,
-      exceeded,
-      failure,
-      budgetMs,
-      final,
-      role,
-      timeout,
-      duplicate,
-    }): ExplainStage => {
-      const analysis = analyzePlan({
-        stage: entry.stage,
-        plan,
-        analyzed: measured,
-        tables,
-        countCap: run.countCap,
-        facetSplitAbove: run.facetSplitAbove,
-        root: run.resource,
-        pagination: {
-          mode: pagination.mode,
-          offset,
-          pageSize,
-          pageIndex: pagination.mode === "offset" ? pagination.pageIndex : 1,
-        },
-        allowsCursor: run.allowsCursor,
-        hasSearch: run.request.search.value.length > 0,
-        relationSorts: run.relationSorts,
-        groupingSets: entry.groupingSets === true,
-        carriesCount: entry.carriesCount === true,
-        facets: entry.facets,
-        indexes,
-      });
-      const ordinal = (position: number) => ["1st", "2nd", "3rd"][position - 1] ?? `${position}th`;
-      const kind = final ? "ordinary" : entry.attempt;
-      // One role per row: which attempt of which statement, and for a page the count outcome.
-      const attempt =
-        role && kind
-          ? `${entry.stage === "count" ? "count" : "page"}${role.outcome ? ` · count ${role.outcome}` : ""}: ${ordinal(role.nth)} attempt, ${final ? "no budget" : millis(entry.budget)}, ${kind} plan`
-          : undefined;
-      const label = [
-        entry.stage === "facets" && entry.facets
-          ? `${entry.facets.join(", ")}${entry.groupingSets ? " (GROUPING SETS)" : ""}`
-          : undefined,
-        attempt,
-        entry.note,
-      ]
-        .filter(Boolean)
-        .join("; ");
-      const summary = duplicate
-        ? `the statement of an earlier row: ${analysis.summary}`
-        : failure
-          ? `${failure}; planned: ${analysis.summary}`
-          : timeout?.exceeded
-            ? `stopped at query.timeouts.${entry.stage === "ids" ? "page" : entry.stage} (${millis(timeout.ms)}); planned: ${analysis.summary}`
-            : exceeded
-              ? `stopped at its ${millis(budgetMs)} budget; planned: ${analysis.summary}`
-              : analysis.summary;
-      return {
-        stage: entry.stage,
-        ...(label ? { label } : {}),
-        sql: statementText(entry.statement),
-        ...(executionTime !== undefined && (measured || exceeded || failure)
-          ? { ms: executionTime }
-          : {}),
-        ...(analysis.rowsRead === undefined ? {} : { rowsRead: analysis.rowsRead }),
-        ...(analysis.rowsReturned === undefined ? {} : { rowsReturned: analysis.rowsReturned }),
-        summary,
-        plan,
-        warnings: duplicate ? [] : analysis.warnings,
-        ...(failure ? { failure } : {}),
-        ...(timeout ? { timeout } : {}),
-        ...(role ? { attemptNumber: role.nth } : {}),
-        ...(role?.outcome ? { countOutcome: role.outcome } : {}),
-        ...(entry.attempt === undefined
-          ? {}
-          : {
-              attempt: entry.attempt,
-              ...(final ? { final: true } : {}),
-              ...(budgeted(entry) && !final && analyze
-                ? { budget: { ms: budgetMs ?? entry.budget!, exceeded: exceeded === true } }
-                : {}),
-            }),
-      };
-    },
-  );
+      analyzed: measured,
+      tables,
+      countCap: run.countCap,
+      facetSplitAbove: run.facetSplitAbove,
+      root: run.resource,
+      pagination: {
+        mode: pagination.mode,
+        offset,
+        pageSize,
+        pageIndex: pagination.mode === "offset" ? pagination.pageIndex : 1,
+      },
+      allowsCursor: run.allowsCursor,
+      hasSearch: run.request.search.value.length > 0,
+      relationSorts: run.relationSorts,
+      groupingSets: entry.groupingSets === true,
+      carriesCount: entry.carriesCount === true,
+      facets: entry.facets,
+      indexes,
+    });
+    const label = [
+      entry.stage === "facets" && entry.facets
+        ? `${entry.facets.join(", ")}${entry.groupingSets ? " (GROUPING SETS)" : ""}`
+        : undefined,
+      entry.search === "probe" ? "search probe" : entry.search ? `${entry.search} plan` : undefined,
+      entry.note,
+    ]
+      .filter(Boolean)
+      .join("; ");
+    return {
+      stage: entry.stage,
+      ...(label ? { label } : {}),
+      sql: statementText(entry.statement),
+      ...(executionTime !== undefined && measured ? { ms: executionTime } : {}),
+      ...(analysis.rowsRead === undefined ? {} : { rowsRead: analysis.rowsRead }),
+      ...(analysis.rowsReturned === undefined ? {} : { rowsReturned: analysis.rowsReturned }),
+      summary: analysis.summary,
+      plan,
+      warnings: analysis.warnings,
+      ...(entry.search ? { search: entry.search } : {}),
+    };
+  });
 
-  // Say which attempt query keeps for the count and for the page, and why.
-  for (const stage of ["count", "ids"] as const) {
-    const first = ran.find(
-      ({ entry, final }) =>
-        !final && entry.stage === stage && entry.attempt === "ordinary" && budgeted(entry),
-    );
-    const second = ran.find(
-      ({ entry }) => entry.stage === stage && entry.attempt === "indexed" && budgeted(entry),
-    );
-    if (!first && !second) continue;
-    const what = stage === "count" ? "the count" : "the page";
-    const ordinaryBudget = first?.budgetMs ?? first?.entry.budget ?? second?.entry.budget;
-    const indexedBudget = second?.budgetMs ?? second?.entry.budget;
-    const steered = stage === "ids" && informed;
-    if (analyze) {
-      const outcome = kept.get(stage);
-      const why =
-        steered && countOutcome
-          ? countOutcome.underCap
-            ? `the count came back under its cap (${formatNumber(countOutcome.counted)} rows), so ${what} starts on the indexed plan; `
-            : `the count hit its cap, so ${what} starts on the ordinary plan; `
-          : steered && countTimedOut
-            ? `the count timed out, so ${what} takes the per-statement path; `
-            : "";
-      const body =
-        outcome === "timeout"
-          ? `the ordinary plan, run with no budget, ran over query.timeouts.count (${formatNumber(timeouts.count ?? 0)} ms): query reports no count (pageInfo count "none", reason "timeout") and goes on`
-          : outcome === "failed"
-            ? `${ran.find(({ failure, entry }) => failure && entry.stage === stage)?.failure ?? ""}: the request fails there, so later statements are not run`
-            : outcome === "ordinary"
-              ? `the ordinary plan finished within its ${ordinaryBudget} ms budget, so query keeps it and never runs the indexed plan`
-              : outcome === "indexed"
-                ? `${first?.exceeded ? `the ordinary plan ran over its ${ordinaryBudget} ms budget and ` : ""}the indexed plan finished within its ${indexedBudget} ms, so query keeps it; ${what} pays ${first?.exceeded ? `the first ${ordinaryBudget} ms on every request with this search` : "nothing extra"}`
-                : `${first?.exceeded ? `the ordinary plan ran over its ${ordinaryBudget} ms budget and ` : ""}the indexed plan ran over its ${indexedBudget} ms too, so query runs the ordinary plan again with no budget and keeps it`;
-      notes.push(`search, ${what}: ${why}${body}`);
-    } else if (first && second) {
-      const cost = (node: Node) => number(node, "Total Cost") ?? 0;
-      const ordinaryCost = cost(first.plan);
-      const indexedCost = cost(second.plan);
+  if (probeAt >= 0) {
+    const rows = formatNumber(indexedSearchPageRows);
+    if (analyze && probeFound !== undefined) {
+      const many = probeFound > indexedSearchPageRows;
       notes.push(
-        `search, ${what}: the engine runs the ordinary plan with a ${ordinaryBudget} ms budget; if that runs over it tries the indexed plan with ${indexedBudget} ms; if that runs over too it runs the ordinary plan again with no budget${steered ? ". The count steers it: when the count comes back under its cap the page starts on the indexed plan, and when the count hits the cap it starts on the ordinary plan" : ""}. It cannot know which before running. PostgreSQL costs the ordinary plan at ${formatNumber(ordinaryCost)} and the indexed plan at ${formatNumber(indexedCost)}, so ${indexedCost < ordinaryCost ? "it expects the indexed plan to be cheaper: a rare term falls back to it" : "it expects the ordinary plan to be the cheaper one"}`,
+        `search: the probe found ${probeFound >= probeRows ? `at least ${formatNumber(probeRows)}` : formatNumber(probeFound)} matches through the trigram indexes, so the page ${many ? "walks the sort index and stops after one page (ordinary plan)" : "sorts them all (indexed plan)"}${run.request.pagination.count === "exact" ? (probeFound >= probeRows ? ", and the exact count runs on the ordinary plan" : ", and the probe is the exact count") : ""}`,
+      );
+    } else {
+      notes.push(
+        `search: a probe counts the matches through the trigram indexes, up to ${formatNumber(probeRows)}. With at most ${rows}, the page sorts them all (indexed plan); with more, it walks the sort index and stops after one page (ordinary plan). Both page plans are listed; analyze runs the one the probe selects`,
       );
     }
   }
-
   if (analyze && pageSkipped) {
     notes.push(
       "the count is 0, so query returns before it runs the page: the page is not run here either",
     );
-  }
-  if (!analyze) {
-    const configured = (["count", "facets", "summary"] as const)
-      .filter((stage) => timeouts[stage] !== undefined)
-      .map((stage) => `${stage} ${formatNumber(timeouts[stage]!)} ms`);
-    if (configured.length > 0) {
-      notes.push(
-        `query.timeouts (${configured.join(", ")}) apply when the statements run; a plain explain runs nothing, and analyze applies them`,
-      );
-    }
   }
 
   return {

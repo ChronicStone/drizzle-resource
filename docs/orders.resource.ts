@@ -24,7 +24,7 @@ export const ordersResource = engine.defineResource("orders", {
   },
   query: {
     defaults: {
-      pagination: { mode: "cursor", pageSize: 25 },
+      pagination: { maxCount: "exact", mode: "cursor", pageSize: 25 },
     },
     pagination: { modes: ["cursor", "offset"] },
     facets: {

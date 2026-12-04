@@ -63,7 +63,7 @@ try {
   const resource = createQueryEngine({ db, schema, relations }).defineResource("consumption", {
     relations: { account: true },
     query: {
-      pagination: { modes: ["offset", "cursor"] },
+      pagination: { maxCount: "exact", modes: ["offset", "cursor"] },
       facets: { allowed: ["year", "month", "billed", "account.name", "account.type"] },
     },
   });

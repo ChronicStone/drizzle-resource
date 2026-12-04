@@ -91,22 +91,24 @@ const engine = createQueryEngine({ db, schema, relations });
 const allowed = ["kind", "region", "flag", "org", "owner.name"] as const;
 const auto = engine.defineResource("events", {
   relations: { owner: true },
-  query: { pagination: { modes: ["offset"] }, facets: { allowed: [...allowed] } },
+  query: {
+    pagination: { maxCount: "exact", modes: ["offset"] },
+    facets: { allowed: [...allowed] },
+  },
 });
 /** The same resource with other facet and timeout settings, on `events`, `fresh` or `tiny`. */
 function define(
   key: "events" | "fresh" | "tiny",
   facets: { splitAbove?: number; whenCapped?: "skip" | "run" } = {},
-  query: { countCap?: number; timeouts?: { facets?: number } } = {},
+  query: { countCap?: number } = {},
 ): typeof auto {
   return engine.defineResource(
     key as "events",
     {
       relations: { owner: true },
       query: {
-        pagination: { modes: ["offset"], countCap: query.countCap },
+        pagination: { maxCount: "exact", modes: ["offset"], countCap: query.countCap },
         facets: { allowed: [...allowed], ...facets },
-        ...(query.timeouts ? { timeouts: query.timeouts } : {}),
       },
     } as never,
   ) as unknown as typeof auto;
@@ -119,7 +121,7 @@ function defineLoose(splitAbove: number) {
   return engine.defineResource("loose", {
     relations: { owner: true },
     query: {
-      pagination: { modes: ["offset"] },
+      pagination: { maxCount: "exact", modes: ["offset"] },
       facets: { allowed: ["kind", "org", "owner.name"], splitAbove },
     },
   });
@@ -132,7 +134,6 @@ const skippingGrouped = define(
   { splitAbove: Infinity, whenCapped: "skip" },
   { countCap: 10 },
 );
-const timed = define("events", { splitAbove: 0 }, { timeouts: { facets: 150 } });
 
 function request(extra: Partial<QueryRequestInput> = {}, count = "exact"): QueryRequestInput {
   return {
@@ -366,26 +367,6 @@ describe.skipIf(!connectionString)("facets split into statements", () => {
     );
     const ownerTotal = shared.facets![1]!.options.reduce((sum, option) => sum + option.count, 0);
     expect(ownerTotal).toBeLessThan(expected!.total as number);
-  });
-
-  it("times out one facet and keeps the others", async () => {
-    const locker = await client.connect();
-    await locker.query("begin");
-    await locker.query(`lock table "${namespace.schemaName}"."owners" in access exclusive mode`);
-    try {
-      const result = await timed.queryFacets({
-        request: request(),
-        facets: [{ key: "kind" }, { key: "owner.name" }, { key: "region" }],
-      });
-      expect(result.facets.map(({ key, status }) => [key, status])).toEqual([
-        ["kind", "ok"],
-        ["owner.name", "timeout"],
-        ["region", "ok"],
-      ]);
-    } finally {
-      await locker.query("rollback");
-      locker.release();
-    }
   });
 
   it("skips split facets above the cap and runs them below it", async () => {

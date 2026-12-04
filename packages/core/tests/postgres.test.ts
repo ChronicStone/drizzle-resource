@@ -86,7 +86,7 @@ const engine = createQueryEngine({ db, schema, relations });
 const resource = engine.defineResource("items", {
   relations: { category: true, tags: true },
   query: {
-    pagination: { modes: ["offset", "cursor"] },
+    pagination: { maxCount: "exact", modes: ["offset", "cursor"] },
     facets: { allowed: ["tenant", "rank", "active", "category.name", "tags.label"] },
     scope: (filters) => filters.is("tenant", "a"),
   },
@@ -95,7 +95,7 @@ const resource = engine.defineResource("items", {
 const splitResource = engine.defineResource("items", {
   relations: { category: true, tags: true },
   query: {
-    pagination: { modes: ["offset", "cursor"] },
+    pagination: { maxCount: "exact", modes: ["offset", "cursor"] },
     facets: { allowed: ["tenant", "rank", "active", "category.name", "tags.label"], splitAbove: 0 },
     scope: (filters) => filters.is("tenant", "a"),
   },
@@ -229,7 +229,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
 
   it("uses one indexed cursor boundary and retains ties on mixed sort directions", async () => {
     const lookup = engine.defineResource("keys", {
-      query: { pagination: { modes: ["offset", "cursor"] } },
+      query: { pagination: { maxCount: "exact", modes: ["offset", "cursor"] } },
     });
     for (const direction of ["asc", "desc"] as const) {
       const sorting = [
@@ -312,6 +312,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
 
   it("weights repeated keys before joining, preserves duplicate labels and ignores absent relations", async () => {
     const report = engine.defineResource("items", {
+      query: { pagination: { maxCount: "exact" } },
       relations: { category: true },
       summary: (t) => ({ rows: sql<number>`count(${t.id})`.mapWith(Number) }),
     });
@@ -654,6 +655,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
     "derives safe cardinality from the %s key",
     async (relation) => {
       const lookup = engine.defineResource("lookups", {
+        query: { pagination: { maxCount: "exact" } },
         relations: { composite: true, byStable: true, byIndex: true },
       });
       const start = statements.length;
@@ -671,7 +673,10 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
   );
 
   it("searches a non-unique one relation without multiplying root rows", async () => {
-    const lookup = engine.defineResource("lookups", { relations: { partial: true } });
+    const lookup = engine.defineResource("lookups", {
+      query: { pagination: { maxCount: "exact" } },
+      relations: { partial: true },
+    });
     const start = statements.length;
     const result = await lookup.queryIds({
       request: {
@@ -768,6 +773,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
     const scanned = engine.defineResource("items", {
       relations: { category: true },
       query: {
+        pagination: { maxCount: "exact" },
         validation: { maxPageSize: 1 },
         scope: (filters) => {
           scopeCalls += 1;
@@ -796,7 +802,9 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
   });
 
   it("decodes nonstandard ID columns without losing bigint precision", async () => {
-    const tokenResource = engine.defineResource("tokens", {});
+    const tokenResource = engine.defineResource("tokens", {
+      query: { pagination: { maxCount: "exact" } },
+    });
     const ids = await tokenResource.scan({ batchSize: 1 }, async (batches) => {
       const selected: bigint[] = [];
       for await (const batch of batches) selected.push(...batch.rows.map(({ id }) => id));
@@ -844,7 +852,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
       "items",
       {
         relations: { category: true, tags: true },
-        query: { scope: (filters) => filters.is("tenant", "a") },
+        query: { pagination: { maxCount: "exact" }, scope: (filters) => filters.is("tenant", "a") },
       },
     );
     const start = statements.length;
@@ -854,8 +862,11 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
         request: { ...request, search: { value, fields: ["name", "category.name"] } },
       });
       expect(result).toEqual(expected[index]);
-      expect(statements.slice(before).filter((query) => query.startsWith("explain"))).toHaveLength(
-        /[\p{L}\p{N}]{3}/u.test(value) ? 2 : 0,
+      // No planner estimates: a probe through the trigram indexes chooses the plan.
+      const ran = statements.slice(before);
+      expect(ran.filter((query) => query.startsWith("explain"))).toHaveLength(0);
+      expect(ran.some((query) => query.includes("count(*)") && query.includes(" union "))).toBe(
+        /[\p{L}\p{N}]{3}/u.test(value),
       );
     }
     const queries = statements.slice(start);
@@ -957,7 +968,10 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
       },
     );
     expect(calls).toBe(0);
-    const lookup = engine.defineResource("lookups", { relations: { partial: true } });
+    const lookup = engine.defineResource("lookups", {
+      query: { pagination: { maxCount: "exact" } },
+      relations: { partial: true },
+    });
     const ids = await lookup.scan(
       { request: { search: { value: "same", fields: ["partial.code"] } }, batchSize: 1 },
       async (batches) => {

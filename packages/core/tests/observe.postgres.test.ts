@@ -25,67 +25,19 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
     events.length = 0;
   });
 
-  it("reports the planning of a cross-table search: catalog reads, then plan estimates", async () => {
-    // First search of the run: it also reads the index catalog, once per table.
+  it("reports a cross-table search: the probe, then the page, with no plan estimates", async () => {
     await ordersResource.query({
       request: pageRequest({
         pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "none" },
         search: { value: "ref-1999", fields: ["reference", "customer.name"] },
       }),
     });
-    expect(stages().filter((stage) => stage === "plan")).toHaveLength(2);
-    expect(stages().slice(-2)).toEqual(["ids", "rows"]);
+    // The plan events are the index catalog reads, once per table; no plan is estimated.
+    const plans = events.filter((event) => event.stage === "plan");
+    expect(plans.some((event) => /^explain/.test(event.sql))).toBe(false);
+    expect(stages().slice(-3)).toEqual(["count", "ids", "rows"]);
+    expect(events.find((event) => event.stage === "count")!.sql).toContain(" union ");
     expect(events[0]!.shape).toContain("search customer.name,reference");
-
-    events.length = 0;
-    await ordersResource.query({
-      request: pageRequest({
-        search: { value: "ref-1999", fields: ["reference", "customer.name"] },
-      }),
-    });
-    expect(stages().filter((stage) => stage === "plan")).toHaveLength(2);
-    expect(
-      events.filter((event) => event.stage === "plan").every((event) => /^explain/.test(event.sql)),
-    ).toBe(true);
-    expect(stages()).toContain("count");
-  });
-
-  it("reports the search attempts that ran out of budget, then the ordinary plan again", async () => {
-    const budgeted = fixture.engine.defineResource("orders", {
-      relations: { customer: true },
-      query: {
-        pagination: { modes: ["offset"] },
-        search: { allowed: ["reference", "customer.name"], planBudget: 40 },
-      },
-    });
-    const locker = await fixture.client.connect();
-    await locker.query("begin");
-    const table = (fixture.orders as any)[Symbol.for("drizzle:Name")];
-    const schemaName = (fixture.orders as any)[Symbol.for("drizzle:Schema")];
-    await locker.query(`lock table "${schemaName}"."${table}" in access exclusive mode`);
-    try {
-      const pending = budgeted.queryIds({
-        request: pageRequest({
-          pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "none" },
-          search: { value: "ref-1999", fields: ["reference", "customer.name"] },
-        }),
-      });
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      await locker.query("rollback");
-      await pending;
-    } finally {
-      await locker.query("rollback").catch(() => undefined);
-      locker.release();
-    }
-    // Under the lock nothing finishes: the ordinary attempt runs over its budget, the indexed
-    // attempt over its larger one, and the ordinary plan runs once more with no budget.
-    const ids = events.filter((event) => event.stage === "ids");
-    expect(ids).toHaveLength(3);
-    expect(ids[0]!.error).toMatchObject({ cause: { code: "57014" } });
-    expect(ids[1]!.error).toMatchObject({ cause: { code: "57014" } });
-    expect(ids[2]!.error).toBeUndefined();
-    expect(ids[1]!.sql).not.toBe(ids[0]!.sql);
-    expect(ids[2]!.sql).toBe(ids[0]!.sql);
   });
 
   it("reports an exact count, the ids and the rows of an offset page", async () => {
@@ -154,7 +106,7 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
     const split = fixture.engine.defineResource("orders", {
       relations: { customer: true },
       query: {
-        pagination: { modes: ["offset"] },
+        pagination: { maxCount: "exact", modes: ["offset"] },
         // The fixture table has 20,000 rows.
         facets: { allowed: ["status", "region", "customer.country"], splitAbove: 10_000 },
       },
@@ -267,7 +219,7 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
         pagination: { mode: "cursor", cursor, pageSize: 5, count: "none" },
       }),
     });
-    expect(events.length).toBeGreaterThan(6);
+    expect(events.length).toBeGreaterThanOrEqual(6);
     for (const event of events) {
       const printed = JSON.stringify({ ...event, error: undefined });
       for (const value of [secret, needle, "777123", "888456", cursor]) {
@@ -359,7 +311,7 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
     const define = (engine: typeof throwing) =>
       engine.defineResource(
         "orders" as never,
-        { query: { pagination: { modes: ["offset"] } } } as never,
+        { query: { pagination: { maxCount: "exact", modes: ["offset"] } } } as never,
       ) as any;
     const baseline = await define(
       createQueryEngine({
@@ -370,30 +322,6 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
     ).query({ request });
     expect(await define(throwing).query({ request })).toEqual(baseline);
     expect(await define(rejecting).query({ request })).toEqual(baseline);
-  });
-
-  it("reports a statement that times out with its error while the request degrades", async () => {
-    const timed = fixture.engine.defineResource("orders", {
-      query: { pagination: { modes: ["offset"] }, timeouts: { count: 40 } },
-    });
-    const locker = await fixture.client.connect();
-    await locker.query("begin");
-    const table = (fixture.orders as any)[Symbol.for("drizzle:Name")];
-    const schemaName = (fixture.orders as any)[Symbol.for("drizzle:Schema")];
-    await locker.query(`lock table "${schemaName}"."${table}" in access exclusive mode`);
-    try {
-      const pending = timed.query({ request: pageRequest() });
-      await new Promise((resolve) => setTimeout(resolve, 400));
-      await locker.query("rollback");
-      const result = await pending;
-      expect(result.pageInfo).toMatchObject({ count: "none", reason: "timeout" });
-    } finally {
-      await locker.query("rollback").catch(() => undefined);
-      locker.release();
-    }
-    const count = events.find((event) => event.stage === "count")!;
-    expect(count.error).toMatchObject({ cause: { code: "57014" } });
-    expect(count.rows).toBe(0);
   });
 });
 

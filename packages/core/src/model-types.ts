@@ -162,13 +162,7 @@ export type SummaryResult<S> = {
 type SummaryFields<S, M, K extends keyof S> = Omit<Columns<S, K>, Keys<M, K, "private">> & {
   [F in keyof Virtuals<M, K>]: SQL<Value<Virtuals<M, K>[F]>>;
 };
-/**
- * `summaryStatus` is `"timeout"` when `timeouts.summary` was exceeded. `summary` then holds `null`
- * for every key, whatever the key's static type, so narrow on `summaryStatus` before reading it.
- */
-type WithSummary<R, S, B> = B extends true
-  ? R & { summary: SummaryResult<S>; summaryStatus: "ok" | "timeout" }
-  : R;
+type WithSummary<R, S, B> = B extends true ? R & { summary: SummaryResult<S> } : R;
 type SelectionArgs<N, L> = { view?: N; load?: never } | { view?: never; load?: L };
 type HasModelPolicies<R, M, K, W, Depth extends unknown[] = []> = Depth["length"] extends 8
   ? true
