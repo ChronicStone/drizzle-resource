@@ -56,6 +56,7 @@ import {
   scanPostgresCursor,
 } from "./postgres.js";
 import { isAboveCap, skippedFacets } from "./capped.js";
+import { assertRunnable, defaultDatabase } from "./connection.js";
 import { indexedSearchPageRows, probeLimit } from "./contracts.js";
 import { createStatementObserver } from "./observe.js";
 import type { CapturedStatement, QueryObserver } from "./observe.js";
@@ -101,7 +102,8 @@ function isExactCount(count: QueryPageCount) {
   return count.count === "exact" || (count.count === "capped" && count.exact);
 }
 
-const utilsCache = new WeakMap<object, unknown>();
+/** Per resource, the utils of each database it ran on without a tap or a capture. */
+const utilsCache = new WeakMap<object, WeakMap<object, unknown>>();
 const scopeFilterNodes = new WeakSet<QueryFilterNode>();
 const uniqueKeysCache = new WeakMap<PgTable, string[][]>();
 const postgresDialect = new PgDialect();
@@ -558,7 +560,7 @@ export function createQueryResourceUtils<
   config: QueryEngineConfig<TDb, TSchema, TRelations>,
   {
     resource,
-    db: database = config.db,
+    db: database = defaultDatabase(config),
     tap,
     capture,
   }: {
@@ -571,7 +573,9 @@ export function createQueryResourceUtils<
   },
 ): QueryResourceUtils<TRow, TWith> {
   const shared = tap === undefined && capture === undefined;
-  const cached = shared && database === config.db ? utilsCache.get(resource) : undefined;
+  if (capture === undefined) assertRunnable(database);
+  const cacheable = shared && database === defaultDatabase(config);
+  const cached = cacheable ? utilsCache.get(resource)?.get(database) : undefined;
   if (cached) return cached as QueryResourceUtils<TRow, TWith>;
   const observer = createStatementObserver(String(resource.key), [config.onQuery, tap], {
     ignoreFilter: isScopeFilterNode,
@@ -2051,8 +2055,10 @@ export function createQueryResourceUtils<
     resolveField,
   } satisfies QueryResourceUtils<TRow, TWith>;
 
-  if (shared && database === config.db) {
-    utilsCache.set(resource, utils);
+  if (cacheable) {
+    let byDatabase = utilsCache.get(resource);
+    if (!byDatabase) utilsCache.set(resource, (byDatabase = new WeakMap()));
+    byDatabase.set(database, utils);
   }
   return utils;
 }

@@ -32,6 +32,7 @@ import {
   isScopeFilterNode,
   mergeScopeFilters,
 } from "./sql.js";
+import { assertRunnable, connectEngine, defaultDatabase } from "./connection.js";
 import { explainCaptured } from "./explain.js";
 import type { CapturedStatement, QueryEvent, QueryObserver } from "./observe.js";
 import { createQueryFilterBuilder } from "./filters.js";
@@ -580,7 +581,9 @@ export function createQueryEngine<
         key: String(root),
         table: config.schema[root] as IndexCheckTarget["table"],
         schema: config.schema as Record<string, unknown>,
-        db: config.db,
+        get db() {
+          return defaultDatabase(config);
+        },
         fields: fieldRegistry,
         trustedFields: trustedFieldRegistry,
         scope: options.query?.scope,
@@ -739,7 +742,7 @@ export function createQueryEngine<
           analyze?: boolean;
           summary?: boolean;
         }) => {
-          const database = db ?? config.db;
+          const database = db ?? defaultDatabase(config);
           if (!isPostgresDatabase(database)) {
             throw new Error(
               "explain() needs a PostgreSQL database: it runs EXPLAIN on the statements the engine builds",
@@ -963,7 +966,9 @@ export function createQueryEngine<
         );
         const hydrationRelations = resolveHydrationRelations("query", args.load);
         const projection = resolveProjection(hydrationRelations, args.view);
-        return withScanDatabase(args.db ?? config.db, async (database) => {
+        const scanDatabase = args.db ?? defaultDatabase(config);
+        assertRunnable(scanDatabase);
+        return withScanDatabase(scanDatabase, async (database) => {
           const utils = createQueryResourceUtils(config, {
             resource: trustedResource,
             db: database,
@@ -1320,6 +1325,19 @@ export function createQueryEngine<
     return {
       withContext<TContext extends GenericObject>() {
         return buildEngine<TContext>();
+      },
+      connect(db: QueryEngineDb, connectOptions: { onQuery?: QueryObserver } = {}) {
+        connectEngine(config, db);
+        const extra = connectOptions.onQuery;
+        if (extra) {
+          const own = inputConfig.onQuery;
+          config.onQuery = own
+            ? (event) => {
+                own(event);
+                extra(event);
+              }
+            : extra;
+        }
       },
       checkIndexes: (checkOptions?: CheckIndexesOptions) =>
         runIndexChecks(indexChecks.targets(), checkOptions),

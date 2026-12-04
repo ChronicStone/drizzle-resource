@@ -7,6 +7,7 @@
     "drizzle-orm",
     "facets",
     "filters",
+    "nestjs",
     "pagination",
     "query",
     "sorting",
@@ -49,6 +50,11 @@
       "types": "./build/vine.d.ts",
       "import": "./build/vine.js",
       "default": "./build/vine.js"
+    },
+    "./nestjs": {
+      "types": "./build/nestjs.d.ts",
+      "import": "./build/nestjs.js",
+      "default": "./build/nestjs.js"
     }
   },
   "publishConfig": {
@@ -65,8 +71,11 @@
     "drizzle-orm": "1.0.0-rc.5"
   },
   "peerDependencies": {
+    "@nestjs/common": "^10.0.0 || ^11.0.0",
+    "@nestjs/core": "^10.0.0 || ^11.0.0",
     "@vinejs/vine": "^4.4.0",
     "drizzle-orm": ">=1.0.0-rc.5",
+    "rxjs": "^7.0.0",
     "valibot": "^1.4.2",
     "zod": "^4.4.3"
   },
@@ -78,6 +87,15 @@
       "optional": true
     },
     "zod": {
+      "optional": true
+    },
+    "@nestjs/common": {
+      "optional": true
+    },
+    "@nestjs/core": {
+      "optional": true
+    },
+    "rxjs": {
       "optional": true
     }
   }

@@ -1605,6 +1605,15 @@ export interface QueryEngine<
   withContext<TContext extends GenericObject>(): QueryEngine<TDb, TSchema, TRelations, TContext>;
 
   /**
+   * Attach the database every call runs on from now on. For an engine defined before its
+   * connection exists, with `db: drizzle.mock({ relations })`: the mock gives the engine its
+   * types and builds SQL, and a framework connects the real database at boot (the NestJS module
+   * does). A `db` passed to one call still wins. `onQuery` is called next to the engine's own.
+   * Every engine `withContext()` derives from the same `createQueryEngine` call shares it.
+   */
+  connect(db: Omit<TDb, "$client">, options?: { onQuery?: QueryObserver }): void;
+
+  /**
    * Build a typed scope handler that can later be reused in `query.scope`.
    */
   defineScope<
