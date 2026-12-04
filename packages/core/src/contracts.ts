@@ -18,6 +18,16 @@ export const defaultCountCap = 10_000;
 export const indexedSearchPageRows = 10_000;
 
 /**
+ * Rows the search probe counts up to. The page only needs to know whether more than
+ * `indexedSearchPageRows` match; a capped count (or an estimated one, which falls back to it) needs
+ * the cap, which can be higher.
+ */
+export function probeLimit(count: string, countCap: number) {
+  const capped = count === "capped" || count === "estimated";
+  return (capped ? Math.max(countCap, indexedSearchPageRows) : indexedSearchPageRows) + 1;
+}
+
+/**
  * Estimated rows the facets read above which each facet runs as its own statement instead of
  * sharing one `GROUPING SETS` statement (`query.facets.splitAbove`).
  */

@@ -628,6 +628,7 @@ describe.skipIf(!connectionString)("count modes and guards", () => {
       },
     }));
     const planStatements: string[] = [];
+    const planParams: unknown[][] = [];
     // What the engine ran on `notes`, in order: `C:` a count, `P:` the page, then `U` for the
     // indexed plan (a union of trigram branches) or `O` for the ordinary plan.
     const events: string[] = [];
@@ -635,8 +636,9 @@ describe.skipIf(!connectionString)("count modes and guards", () => {
       client,
       relations: planRelations,
       logger: {
-        logQuery(query) {
+        logQuery(query, params) {
           planStatements.push(query);
+          planParams.push(params);
           if (query.includes('"notes"') && !query.startsWith("explain")) {
             if (query.includes("count(*)"))
               events.push(`C:${query.includes(" union ") ? "U" : "O"}`);
@@ -780,6 +782,37 @@ describe.skipIf(!connectionString)("count modes and guards", () => {
         expect(result.pageInfo).toMatchObject({ hasNextPage: false });
         expect(events).toEqual(["C:U"]);
       }
+    });
+
+    it("probes 10,001 rows, or the cap plus one for a capped count with a larger cap", async () => {
+      const wideCap = planEngine.defineResource("notes", {
+        relations: { owner: true },
+        query: {
+          search: { allowed: ["body", "owner.name"] },
+          pagination: { countCap: 20_000, maxCount: "exact" },
+        },
+      });
+      const probeLimit = () => {
+        const at = planStatements.findIndex(
+          (query) => query.includes("count(*)") && query.includes(" union "),
+        );
+        return planParams[at]!.at(-1);
+      };
+      for (const [count, limit] of [
+        ["none", 10_001],
+        ["exact", 10_001],
+        ["capped", 20_001],
+      ] as const) {
+        planStatements.length = 0;
+        planParams.length = 0;
+        const result = await wideCap.queryIds({ request: searching("common", count) });
+        expect(probeLimit()).toBe(limit);
+        if (count === "capped") continue;
+        expect(result.ids).toEqual([1, 2, 3, 4, 5]);
+      }
+      // 12,100 matches fit under a cap of 20,000: the capped count is exact.
+      const underCap = await wideCap.queryIds({ request: searching("common", "capped") });
+      expect(underCap.pageInfo).toMatchObject({ count: "capped", rowCount: 12_100, exact: true });
     });
 
     it("runs the probe once when the count and the page both need it", async () => {

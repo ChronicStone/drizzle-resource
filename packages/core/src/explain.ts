@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { indexedSearchPageRows } from "./contracts.js";
+import { indexedSearchPageRows, probeLimit } from "./contracts.js";
 import { isPostgresDatabase } from "./postgres.js";
 import { cloneShape, describeRequestShape, statementText } from "./observe.js";
 import type { CapturedStatement, QueryEvent, RequestShape } from "./observe.js";
@@ -834,7 +834,7 @@ export async function explainCaptured(run: ExplainRun): Promise<ExplainReport> {
     (left, right) => rank.get(left.stage)! - rank.get(right.stage)!,
   );
   const probeAt = statements.findIndex((entry) => entry.search === "probe");
-  const probeLimit = Math.max(run.countCap, indexedSearchPageRows) + 1;
+  const probeRows = probeLimit(run.request.pagination.count, run.countCap);
 
   const plainPrefix = sql`explain (verbose, format json)`;
   const analyzePrefix = sql`explain (analyze, buffers, verbose, format json)`;
@@ -871,7 +871,7 @@ export async function explainCaptured(run: ExplainRun): Promise<ExplainReport> {
       if (probeFound === undefined || entry.search === undefined || entry.search === "probe")
         return true;
       // The exact count of a search runs only when the probe stopped at its limit.
-      if (entry.stage === "count") return probeFound >= probeLimit;
+      if (entry.stage === "count") return probeFound >= probeRows;
       return entry.search === (probeFound <= indexedSearchPageRows ? "indexed" : "ordinary");
     };
 
@@ -1009,11 +1009,11 @@ export async function explainCaptured(run: ExplainRun): Promise<ExplainReport> {
     if (analyze && probeFound !== undefined) {
       const many = probeFound > indexedSearchPageRows;
       notes.push(
-        `search: the probe found ${probeFound >= probeLimit ? `at least ${formatNumber(probeLimit)}` : formatNumber(probeFound)} matches through the trigram indexes, so the page ${many ? "walks the sort index and stops after one page (ordinary plan)" : "sorts them all (indexed plan)"}${run.request.pagination.count === "exact" ? (probeFound >= probeLimit ? ", and the exact count runs on the ordinary plan" : ", and the probe is the exact count") : ""}`,
+        `search: the probe found ${probeFound >= probeRows ? `at least ${formatNumber(probeRows)}` : formatNumber(probeFound)} matches through the trigram indexes, so the page ${many ? "walks the sort index and stops after one page (ordinary plan)" : "sorts them all (indexed plan)"}${run.request.pagination.count === "exact" ? (probeFound >= probeRows ? ", and the exact count runs on the ordinary plan" : ", and the probe is the exact count") : ""}`,
       );
     } else {
       notes.push(
-        `search: a probe counts the matches through the trigram indexes, up to ${formatNumber(probeLimit)}. With at most ${rows}, the page sorts them all (indexed plan); with more, it walks the sort index and stops after one page (ordinary plan). Both page plans are listed; analyze runs the one the probe selects`,
+        `search: a probe counts the matches through the trigram indexes, up to ${formatNumber(probeRows)}. With at most ${rows}, the page sorts them all (indexed plan); with more, it walks the sort index and stops after one page (ordinary plan). Both page plans are listed; analyze runs the one the probe selects`,
       );
     }
   }

@@ -37,7 +37,7 @@ The engine bounds cost by **rows**, never by time. A stage either answers or thr
 
 Applies where the indexed plan exists: every searched column has a `pg_trgm` index and the search spans the root and a relation. It now covers every count mode, `exact` included, so one rule replaces both the time budget and the planner-cost comparison.
 
-- **A probe counts the matches with the indexed plan, up to a limit.** The limit is `max(countCap, 10,000) + 1`. Each union branch selects distinct root ids (a filter through a relation whose key is not unique would otherwise repeat a root and fill the branch's limit with copies) and stops at the limit; the outer count stops at the limit too. A truncated branch means more distinct roots match than the limit, so stopping it early never changes the answer.
+- **A probe counts the matches with the indexed plan, up to a limit.** The limit is 10,001, or `countCap + 1` for a capped count whose cap is above 10,000. Each union branch selects distinct root ids (a filter through a relation whose key is not unique would otherwise repeat a root and fill the branch's limit with copies) and stops at the limit; the outer count stops at the limit too. A truncated branch means more distinct roots match than the limit, so stopping it early never changes the answer.
 - **The count comes from the probe.** `capped`: `min(found, countCap)`, exact when `found <= countCap`. `exact`: when the probe was not truncated it is the exact count and no second statement runs; when it was, the exact count runs on the ordinary plan (counting a million-row union would be slower).
 - **The page follows the probe, at a fixed 10,000 rows.** Up to 10,000 matches: the page runs the indexed plan and sorts them. More: the page walks the sort index (ordinary plan) and stops after one page. The switch is an engine constant, not `countCap`: `countCap` is what the user sees, and a cap of 500 or 100,000 must not move the plan.
 - **`count: "none"`** still runs the probe. Measured, it costs 1–35 ms, against 220–400 ms for a rare term on the ordinary plan. It ignores a cursor: rows after a cursor are a subset of all matches, so "at most 10,000" stays true.
@@ -99,7 +99,7 @@ The worst case of the new rule is 99 ms (1,000 matches); the old rule's worst ca
 ## Review (Gemini 4 Neon) and what changed
 
 - **Repeated roots in a branch** (blocker): a filter through a relation with a non-unique key could fill a branch's limit with copies of one root. Fixed: branches select distinct root ids.
-- **The plan switch tied to `countCap`**: decoupled, the switch is 10,000 rows and the probe reads `max(countCap, 10,000) + 1`.
+- **The plan switch tied to `countCap`**: decoupled, the switch is 10,000 rows and the probe reads 10,001 rows, more only for a capped count with a larger cap.
 - **`scan` must not be lowered**: exempt.
 - **Name**: `pagination.maxCount`.
 - **`exact` searches**: use the probe too (adopted).

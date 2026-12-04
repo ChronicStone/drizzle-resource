@@ -56,7 +56,7 @@ import {
   scanPostgresCursor,
 } from "./postgres.js";
 import { isAboveCap, skippedFacets } from "./capped.js";
-import { indexedSearchPageRows } from "./contracts.js";
+import { indexedSearchPageRows, probeLimit } from "./contracts.js";
 import { createStatementObserver } from "./observe.js";
 import type { CapturedStatement, QueryObserver } from "./observe.js";
 
@@ -801,7 +801,7 @@ export function createQueryResourceUtils<
 
   /**
    * Count the matches of a steered search through the trigram indexes, up to
-   * `max(countCap, indexedSearchPageRows) + 1`. Every union branch selects distinct roots and stops at
+   * `probeLimit`: 10,001 rows, or `countCap + 1` for a capped count above it. Every union branch selects distinct roots and stops at
    * that limit: a branch that reaches it already proves more matches than the limit, so stopping
    * it never changes the answer. Measured on 1M rows: 1 to 48 ms for any term, where the ordinary
    * plan takes 180 to 350 ms for a rare one. One probe per request, whatever reads it.
@@ -809,7 +809,7 @@ export function createQueryResourceUtils<
   function probeSearch(request: QueryRequest): Promise<SearchProbe> {
     const known = probes.get(request);
     if (known) return known;
-    const limit = Math.max(countCap(), indexedSearchPageRows) + 1;
+    const limit = probeLimit(request.pagination.count, countCap());
     const probeRequest = { ...request };
     indexedSearchRequests.add(probeRequest);
     branchLimits.set(probeRequest, limit);
