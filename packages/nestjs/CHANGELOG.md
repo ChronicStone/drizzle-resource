@@ -1,0 +1,14 @@
+# @drizzle-resource/nestjs
+
+## 0.1.0
+
+### Minor Changes
+
+- [#54](https://github.com/ChronicStone/drizzle-resource/pull/54) [`c8e7879`](https://github.com/ChronicStone/drizzle-resource/commit/c8e78797efc9bc7630b3b9b5ba91becaf9f6882a) Thanks [@ChronicStone](https://github.com/ChronicStone)! - Add `drizzle-resource/nestjs`: `DrizzleResourceModule.forRoot` / `forRootAsync` connect an engine at boot, `forFeature` and `@InjectResource(resource)` inject resources into services, `ResourceQueryPipe` validates a list request with the schema `requestSchema(resource)` gives (Zod, Valibot or Vine) and answers 400 with every issue's path, and `serverTiming: true` writes a `Server-Timing` header with the time of each stage.
+
+  Add `engine.connect(db, { onQuery })`: define the engine with `db: drizzle.mock({ relations })` at module scope, with every type inferred, and attach the real database once it exists. A call made before `connect` throws and says what to do.
+
+### Patch Changes
+
+- Updated dependencies [[`c8e7879`](https://github.com/ChronicStone/drizzle-resource/commit/c8e78797efc9bc7630b3b9b5ba91becaf9f6882a), [`5f7bb35`](https://github.com/ChronicStone/drizzle-resource/commit/5f7bb3552a893940ea9abec76b05c90b2851430f)]:
+  - @drizzle-resource/core@2.0.0

@@ -54,7 +54,7 @@
     },
     "packages/core": {
       "name": "@drizzle-resource/core",
-      "version": "1.3.0",
+      "version": "2.0.0",
       "devDependencies": {
         "drizzle-orm": "1.0.0-rc.5",
       },
@@ -64,7 +64,7 @@
     },
     "packages/drizzle-resource": {
       "name": "drizzle-resource",
-      "version": "2.8.0",
+      "version": "3.0.0",
       "devDependencies": {
         "drizzle-orm": "1.0.0-rc.5",
       },
@@ -88,21 +88,21 @@
     },
     "packages/nestjs": {
       "name": "@drizzle-resource/nestjs",
-      "version": "0.0.0",
+      "version": "0.1.0",
       "dependencies": {
         "@drizzle-resource/core": "workspace:*",
       },
     },
     "packages/valibot": {
       "name": "@drizzle-resource/valibot",
-      "version": "1.2.0",
+      "version": "2.0.0",
       "dependencies": {
         "@drizzle-resource/core": "workspace:*",
       },
     },
     "packages/vine": {
       "name": "@drizzle-resource/vine",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "dependencies": {
         "@drizzle-resource/core": "workspace:*",
       },
@@ -112,7 +112,7 @@
     },
     "packages/zod": {
       "name": "@drizzle-resource/zod",
-      "version": "1.2.0",
+      "version": "2.0.0",
       "dependencies": {
         "@drizzle-resource/core": "workspace:*",
       },
