@@ -98,11 +98,11 @@ customer, `customer 1` on the relation) + count, two facets and four facets. Eac
 call, timed end to end. Out of the box asks for an exact count, tuned and scoped for a capped one.
 `parts` holds what its page and count statements took, `stages` every statement kind, as the
 engine's `onQuery` hook reported them. `statements` counts the statements of each kind in one
-call (the most any sample ran), and `cancelled` the ones the engine cancelled. A search without
-an exact count makes bounded attempts under `search.planBudget` (25 ms by default; see the search
-page): a cancelled attempt is in `cancelled`, and its time is in `stages` and `parts`, because the
-request waited for it. A cell whose engine ran a different count than the one asked for is marked
-failed. Every other request the harness knows is measured out of the box only.
+call (the most any sample ran), and `cancelled` the ones the connection's `statement_timeout`
+cancelled. A search over trigram-indexed columns runs a probe first, a `count` statement that
+counts the matches through the indexes (see the search page); its time is in `stages` and
+`parts`. The resources set `maxCount: "exact"`, so an exact count asked for is the one that runs;
+a cell whose engine ran a different count than the one asked for is marked failed. Every other request the harness knows is measured out of the box only.
 
 ## Pairs and verdicts
 

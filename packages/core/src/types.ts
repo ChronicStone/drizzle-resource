@@ -168,7 +168,7 @@ export type QueryPaginationInput =
 
 /**
  * The count a page actually carries. `count` is what was used, which can differ from what was
- * requested: the resource's `pagination.count` lowers a more expensive request, and `estimated`
+ * requested: the resource's `pagination.maxCount` lowers a more expensive request, and `estimated`
  * may fall back to `capped`. `none` means no count was asked for.
  */
 export type QueryPageCount =

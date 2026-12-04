@@ -117,7 +117,7 @@ const engine = createQueryEngine({ db, schema: scaleSchema, relations: scaleRela
 const ordersResource = engine.defineResource("orders", {
   relations: { customer: true },
   query: {
-    pagination: { modes: ["offset", "cursor"] },
+    pagination: { maxCount: "exact", modes: ["offset", "cursor"] },
     search: { allowed: ["reference", "customer.name"], defaults: ["reference", "customer.name"] },
     facets: { allowed: ["status", "paid", "customer.segment"] },
     sort: { defaults: [{ key: "createdAt", dir: "desc" }] },
@@ -165,19 +165,25 @@ const createdAtDesc = { defaults: [{ key: "createdAt", dir: "desc" }] } as const
 const indexes = {
   idxTenant: relevant(
     mockEngine(scaleSchema, scaleRelations)
-      .defineResource("orders", { query: { scope: tenantScope, sort: createdAtDesc } })
+      .defineResource("orders", {
+        query: { pagination: { maxCount: "exact" }, scope: tenantScope, sort: createdAtDesc },
+      })
       .checkIndexes({ context: { orgId: 42 } }),
     "default-sort-unindexed",
   ),
   idxTenantLive: relevant(
     await engine
-      .defineResource("orders", { query: { scope: tenantScope, sort: createdAtDesc } })
+      .defineResource("orders", {
+        query: { pagination: { maxCount: "exact" }, scope: tenantScope, sort: createdAtDesc },
+      })
       .checkIndexes({ live: true, context: { orgId: 42 } }),
     "default-sort-unindexed",
   ),
   idxTenantFixed: relevant(
     mockEngine(tenantSchema, tenantRelations)
-      .defineResource("orders", { query: { scope: tenantScope, sort: createdAtDesc } })
+      .defineResource("orders", {
+        query: { pagination: { maxCount: "exact" }, scope: tenantScope, sort: createdAtDesc },
+      })
       .checkIndexes({ context: { orgId: 42 } }),
     "default-sort-unindexed",
   ),
@@ -185,6 +191,7 @@ const indexes = {
     mockEngine(scaleSchema, scaleRelations)
       .defineResource("orders", {
         query: {
+          pagination: { maxCount: "exact" },
           sort: {
             defaults: [
               { key: "status", dir: "asc" },
@@ -201,7 +208,10 @@ const indexes = {
     mockEngine(scaleSchema, scaleRelations)
       .defineResource("orders", {
         relations: { customer: true },
-        query: { sort: { defaults: [{ key: "customer.name", dir: "asc" }] } },
+        query: {
+          pagination: { maxCount: "exact" },
+          sort: { defaults: [{ key: "customer.name", dir: "asc" }] },
+        },
       })
       .checkIndexes(),
     "relation-sort",
@@ -209,7 +219,11 @@ const indexes = {
   idxTextScope: relevant(
     mockEngine(statusSchema, statusRelations)
       .defineResource("orders", {
-        query: { scope: (f: any) => f.and([f.is("status", "paid")]), sort: createdAtDesc },
+        query: {
+          pagination: { maxCount: "exact" },
+          scope: (f: any) => f.and([f.is("status", "paid")]),
+          sort: createdAtDesc,
+        },
       })
       .checkIndexes(),
     "default-sort-unindexed",
@@ -218,6 +232,7 @@ const indexes = {
     mockEngine(softDeleteSchema, softDeleteRelations)
       .defineResource("orders", {
         query: {
+          pagination: { maxCount: "exact" },
           scope: (f: any, ctx: { orgId: number }) =>
             f.and([f.is("orgId", ctx.orgId), f.isEmpty("deletedAt")]),
           sort: createdAtDesc,
@@ -231,6 +246,7 @@ const indexes = {
       .defineResource("orders", {
         relations: { customer: true },
         query: {
+          pagination: { maxCount: "exact" },
           scope: (f: any, ctx: { orgId: number }) => f.and([f.is("customer.orgId", ctx.orgId)]),
           sort: createdAtDesc,
         },
@@ -243,6 +259,7 @@ const indexes = {
       .defineResource("orders", {
         relations: { customer: true },
         query: {
+          pagination: { maxCount: "exact" },
           search: { allowed: ["reference", "status"], defaults: ["reference", "status"] },
           sort: createdAtDesc,
         },
@@ -254,7 +271,10 @@ const indexes = {
     (
       await engine
         .defineResource("customers", {
-          query: { sort: { defaults: [{ key: "name", dir: "asc" }] } },
+          query: {
+            pagination: { maxCount: "exact" },
+            sort: { defaults: [{ key: "name", dir: "asc" }] },
+          },
         })
         .checkIndexes({ live: true, largeTable: { explain: 50_000 } })
     ).filter((f) => f.rule === "default-sort-unindexed"),
@@ -280,13 +300,12 @@ const engineAfter = createQueryEngine({
 const guarded = engineAfter.defineResource("orders", {
   relations: { customer: true },
   query: {
-    pagination: { modes: ["offset", "cursor"], countCap: 10_000 },
+    pagination: { modes: ["offset", "cursor"], countCap: 10_000, maxCount: "capped" },
     defaults: { pagination: { mode: "offset", count: "capped" } },
     search: { allowed: ["reference", "customer.name"], defaults: ["reference", "customer.name"] },
     facets: { allowed: ["status", "paid", "customer.segment"], whenCapped: "skip" },
     sort: { defaults: [{ key: "createdAt", dir: "desc" }], disabled: ["customer.name"] },
     validation: { maxPageIndex: 400 },
-    timeouts: { count: 500, facets: 2_000 },
   },
 });
 const capped = { mode: "offset", pageIndex: 1, pageSize: 50, count: "capped" } as const;
