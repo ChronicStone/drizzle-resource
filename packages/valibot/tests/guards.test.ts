@@ -66,7 +66,6 @@ describe("Valibot count modes and page limits", () => {
     const base = { mode: "offset", pageIndex: 1, pageSize: 10, hasNextPage: true };
     for (const count of [
       { count: "none", rowCount: null },
-      { count: "none", rowCount: null, reason: "timeout" },
       { count: "exact", rowCount: 4 },
       { count: "capped", rowCount: 10_000, exact: false },
       { count: "estimated", rowCount: 8_549_540 },
@@ -92,7 +91,6 @@ describe("Valibot count modes and page limits", () => {
         },
         facets: [
           { key: "status", status: "skipped", reason: "above-cap", options: [] },
-          { key: "kind", status: "timeout", options: [] },
           { key: "org", status: "ok", options: [{ value: "a", count: 1 }] },
         ],
       }).success,
@@ -104,5 +102,19 @@ describe("Valibot count modes and page limits", () => {
         facets: [{ key: "status", options: [] }],
       }).success,
     ).toBe(true);
+    // The timeout fields are gone: a response carrying them is rejected.
+    expect(
+      v.safeParse(response, {
+        rows: [],
+        pageInfo: { ...base, count: "none", rowCount: null, reason: "timeout" },
+      }).success,
+    ).toBe(false);
+    expect(
+      v.safeParse(response, {
+        rows: [],
+        pageInfo: { ...base, count: "none", rowCount: null },
+        facets: [{ key: "kind", status: "timeout", options: [] }],
+      }).success,
+    ).toBe(false);
   });
 });

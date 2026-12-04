@@ -50,7 +50,6 @@ export type {
   QueryPageCount,
   QueryFacetBase,
   QueryFacetsStrategyResponse,
-  ResourceQueryTimeoutsConfig,
   QueryCursorPageInfo,
   QueryCursorPagination,
   QueryFieldPath,

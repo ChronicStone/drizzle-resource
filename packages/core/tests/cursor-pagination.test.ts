@@ -139,7 +139,10 @@ describe("built-in cursor pagination", () => {
       [{ id: "emp_3", __cursor_0: "Linus", __cursor_1: "emp_3" }],
     ]);
     const resource = createQueryEngine({ db, schema, relations }).defineResource("employees", {
-      query: { pagination: { modes: ["cursor"] }, defaults: { pagination: { mode: "cursor" } } },
+      query: {
+        pagination: { maxCount: "exact", modes: ["cursor"] },
+        defaults: { pagination: { mode: "cursor" } },
+      },
     });
 
     const first = await resource.query({ request: request() });
@@ -169,7 +172,7 @@ describe("built-in cursor pagination", () => {
     const resource = createQueryEngine({ db, schema, relations }).defineResource("employees", {
       relations: { department: true },
       query: {
-        pagination: { modes: ["cursor"] },
+        pagination: { maxCount: "exact", modes: ["cursor"] },
         defaults: { pagination: { mode: "cursor" } },
         search: { defaults: ["fullName", "department.name"] },
       },
@@ -188,7 +191,7 @@ describe("built-in cursor pagination", () => {
     const resource = createQueryEngine({ db, schema, relations }).defineResource("employees", {
       relations: { department: true },
       query: {
-        pagination: { modes: ["cursor"] },
+        pagination: { maxCount: "exact", modes: ["cursor"] },
         defaults: { pagination: { mode: "cursor" } },
         search: { defaults: ["fullName", "department.name"] },
       },
@@ -214,7 +217,10 @@ describe("built-in cursor pagination", () => {
       [{ id: "emp_3", __cursor_0: "Grace", __cursor_1: "emp_3" }],
     ]);
     const resource = createQueryEngine({ db, schema, relations }).defineResource("employees", {
-      query: { pagination: { modes: ["cursor"] }, defaults: { pagination: { mode: "cursor" } } },
+      query: {
+        pagination: { maxCount: "exact", modes: ["cursor"] },
+        defaults: { pagination: { mode: "cursor" } },
+      },
     });
 
     const first = await resource.query({ request: request() });
@@ -244,7 +250,10 @@ describe("built-in cursor pagination", () => {
       3,
     );
     const resource = createQueryEngine({ db, schema, relations }).defineResource("employees", {
-      query: { pagination: { modes: ["cursor"] }, defaults: { pagination: { mode: "cursor" } } },
+      query: {
+        pagination: { maxCount: "exact", modes: ["cursor"] },
+        defaults: { pagination: { mode: "cursor" } },
+      },
     });
 
     const page = await resource.query({ request: request(null, "exact") });

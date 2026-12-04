@@ -140,12 +140,10 @@ export interface CapturedStatement {
   /** The exact count of the page is a column of this statement, not a statement of its own. */
   carriesCount?: boolean;
   /**
-   * A search without an exact count runs the `ordinary` plan first, with a time budget, and the
-   * `indexed` plan only when the budget runs out.
+   * A search over trigram-indexed columns. `probe` counts its matches through the indexes; the
+   * statements marked `indexed` or `ordinary` are alternatives, and the probe selects which runs.
    */
-  attempt?: "ordinary" | "indexed";
-  /** The budget of the `ordinary` attempt, in milliseconds. */
-  budget?: number;
+  search?: "probe" | "indexed" | "ordinary";
 }
 
 export interface ObservedStatementOptions<T> {
@@ -155,6 +153,7 @@ export interface ObservedStatementOptions<T> {
   groupingSets?: boolean;
   note?: string;
   carriesCount?: boolean;
+  search?: CapturedStatement["search"];
 }
 
 /**
@@ -288,6 +287,7 @@ export function createStatementObserver(
           groupingSets: statementOptions?.groupingSets,
           note: statementOptions?.note,
           carriesCount: statementOptions?.carriesCount,
+          search: statementOptions?.search,
         });
         return Promise.resolve(statementOptions?.dry as never);
       }

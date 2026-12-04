@@ -9,8 +9,13 @@ import type {
 /** Rows a `capped` count reads when a resource does not set `pagination.countCap`. */
 export const defaultCountCap = 10_000;
 
-/** Milliseconds a search without an exact count spends on its ordinary plan before trying the index. */
-export const defaultSearchPlanBudget = 25;
+/**
+ * Matches up to which the page of a search sorts every match it found through the trigram indexes.
+ * Above it the page walks the sort index instead and stops after one page. Measured on 1M rows:
+ * the indexed page sorts 10,000 matches in 33 ms; with 1M matches it takes 0.5 to 1 s, where the
+ * sort index finds a page in under 5 ms.
+ */
+export const indexedSearchPageRows = 10_000;
 
 /**
  * Estimated rows the facets read above which each facet runs as its own statement instead of

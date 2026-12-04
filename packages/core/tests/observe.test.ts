@@ -6,7 +6,6 @@ import type { ExplainPlanNode, ExplainReport, QueryEvent, QueryRequest } from ".
 import { analyzePlan, lowerExpressions, measuredCount } from "../src/explain.js";
 import type { AnalysisInput } from "../src/explain.js";
 import { createStatementObserver, describeRequestShape } from "../src/observe.js";
-import { isOurTimeout } from "../src/postgres.js";
 
 function request(extra: Partial<QueryRequest> = {}): QueryRequest {
   return {
@@ -550,26 +549,6 @@ describe("advice for text filters", () => {
       /^PostgreSQL keeps no statistics on lower\(status\), so ANALYZE cannot fix/,
     );
     expect(estimate.fix).toContain("CREATE STATISTICS ... ON (lower(status)) FROM orders");
-  });
-});
-
-describe("isOurTimeout", () => {
-  const canceled = { code: "57014" };
-  it("is true only for a cancel that came after the budget", () => {
-    expect(isOurTimeout(canceled, 25.2, 25)).toBe(true);
-    // the margin is a tenth of the budget, at most 5 ms
-    expect(isOurTimeout(canceled, 22.6, 25)).toBe(true);
-    expect(isOurTimeout(canceled, 22.4, 25)).toBe(false);
-    expect(isOurTimeout(canceled, 995, 1000)).toBe(true);
-    expect(isOurTimeout(canceled, 994, 1000)).toBe(false);
-    // a connection that cancels at 10 ms, whatever the 60,000 ms budget
-    expect(isOurTimeout(canceled, 10, 60_000)).toBe(false);
-  });
-
-  it("finds the code in the cause chain, and ignores other errors", () => {
-    expect(isOurTimeout({ cause: { cause: canceled } }, 30, 25)).toBe(true);
-    expect(isOurTimeout({ code: "40001" }, 30, 25)).toBe(false);
-    expect(isOurTimeout(new Error("boom"), 30, 25)).toBe(false);
   });
 });
 

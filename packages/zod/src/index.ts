@@ -32,7 +32,7 @@ interface QuerySchemaResponse<TRow> {
     | { mode: "cursor"; pageSize: number; nextCursor: string | null }
   ) &
     (
-      | { count: "none"; rowCount: null; reason?: "timeout" }
+      | { count: "none"; rowCount: null }
       | { count: "exact"; rowCount: number }
       | { count: "capped"; rowCount: number; exact: boolean }
       | { count: "estimated"; rowCount: number }
@@ -43,10 +43,9 @@ interface QuerySchemaResponse<TRow> {
     nextCursor?: string | null;
     total?: number;
     missing?: number;
-    status?: "ok" | "skipped" | "timeout";
+    status?: "ok" | "skipped";
     reason?: "above-cap";
   }>;
-  summaryStatus?: "ok" | "timeout";
 }
 
 type RelationKey<TRow extends Record<string, unknown>> = {
@@ -664,7 +663,6 @@ export function responseSchema(
             {
               count: z.literal("none"),
               rowCount: z.null(),
-              reason: z.literal("timeout").optional(),
             },
             { count: z.literal("exact"), rowCount: z.number().int().nonnegative() },
             {
@@ -687,11 +685,10 @@ export function responseSchema(
           nextCursor: z.string().nullable().optional(),
           missing: z.number().int().nonnegative().optional(),
           total: z.number().int().nonnegative().optional(),
-          status: z.enum(["ok", "skipped", "timeout"]).optional(),
+          status: z.enum(["ok", "skipped"]).optional(),
           reason: z.literal("above-cap").optional(),
         }),
       )
       .optional(),
-    summaryStatus: z.enum(["ok", "timeout"]).optional(),
   });
 }
