@@ -48,6 +48,7 @@ const engine = createQueryEngine({
 const resource = engine.defineResource("accounts", {
   views: { list: { select: { id: true, name: true, upperName: true, lastNote: true } } },
   query: {
+    pagination: { maxCount: "exact" },
     scope: (filters, context) => filters.gte("id", context.minId),
     search: { allowed: ["name", "upperName"] },
   },
@@ -108,5 +109,21 @@ describe.skipIf(!connectionString)("engine.connect", () => {
       });
       expect(found.rows.map((row) => row.id)).toEqual([3]);
     });
+  });
+
+  it("replaces the onQuery hook of an earlier connect", async () => {
+    const first: string[] = [];
+    const second: string[] = [];
+    engine.connect(db, { onQuery: (event) => void first.push(event.stage) });
+    await resource.query({ request, context: { minId: 1 } });
+    engine.connect(db, { onQuery: (event) => void second.push(event.stage) });
+    first.length = 0;
+    await resource.query({ request, context: { minId: 1 } });
+    expect(first).toEqual([]);
+    expect(second).toContain("ids");
+    engine.connect(db);
+    second.length = 0;
+    await resource.query({ request, context: { minId: 1 } });
+    expect(second).toEqual([]);
   });
 });

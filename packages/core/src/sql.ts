@@ -103,7 +103,10 @@ function isExactCount(count: QueryPageCount) {
 }
 
 /** Per resource, the utils of each database it ran on without a tap or a capture. */
-const utilsCache = new WeakMap<object, WeakMap<object, unknown>>();
+const utilsCache = new WeakMap<
+  object,
+  WeakMap<object, { utils: unknown; onQuery: QueryObserver | undefined }>
+>();
 const scopeFilterNodes = new WeakSet<QueryFilterNode>();
 const uniqueKeysCache = new WeakMap<PgTable, string[][]>();
 const postgresDialect = new PgDialect();
@@ -575,8 +578,11 @@ export function createQueryResourceUtils<
   const shared = tap === undefined && capture === undefined;
   if (capture === undefined) assertRunnable(database);
   const cacheable = shared && database === defaultDatabase(config);
+  // The observer is built with the engine's `onQuery`: a later `engine.connect` that changes it
+  // builds the utils again.
   const cached = cacheable ? utilsCache.get(resource)?.get(database) : undefined;
-  if (cached) return cached as QueryResourceUtils<TRow, TWith>;
+  if (cached && cached.onQuery === config.onQuery)
+    return cached.utils as QueryResourceUtils<TRow, TWith>;
   const observer = createStatementObserver(String(resource.key), [config.onQuery, tap], {
     ignoreFilter: isScopeFilterNode,
     capture,
@@ -2058,7 +2064,7 @@ export function createQueryResourceUtils<
   if (cacheable) {
     let byDatabase = utilsCache.get(resource);
     if (!byDatabase) utilsCache.set(resource, (byDatabase = new WeakMap()));
-    byDatabase.set(database, utils);
+    byDatabase.set(database, { utils, onQuery: config.onQuery });
   }
   return utils;
 }

@@ -190,6 +190,11 @@ export class ResourceQueryPipe<TOutput = unknown> implements PipeTransform<
         ? await validator(value)
         : await (validator as VineValidator<TOutput>).validate(value);
     } catch (error) {
+      // A function validator that throws, such as `(body) => schema.parse(body)`.
+      const issues = (error as { issues?: unknown }).issues;
+      if (Array.isArray(issues) && issues.every((issue) => typeof issue?.message === "string")) {
+        throw invalid(issues.map(standardIssue));
+      }
       const messages = (error as { messages?: unknown }).messages;
       if (Array.isArray(messages)) {
         throw invalid(
@@ -241,12 +246,14 @@ export class ServerTimingInterceptor implements NestInterceptor {
       const value = [...store]
         .map(([stage, ms]) => `${stage};dur=${Math.round(ms * 10) / 10}`)
         .join(", ");
-      if (typeof response.getHeader === "function") {
-        const existing = response.getHeader("Server-Timing");
-        response.setHeader("Server-Timing", existing ? `${existing}, ${value}` : value);
-      } else if (typeof response.header === "function") {
-        response.header("Server-Timing", value);
-      }
+      const existing =
+        typeof response.getHeader === "function" ? response.getHeader("Server-Timing") : undefined;
+      const header = existing ? `${existing}, ${value}` : value;
+      // Express (`res.header` is an alias of `res.set`) and Fastify (`reply.header`) both have it;
+      // a Fastify reply has no `setHeader`.
+      if (typeof response.header === "function") response.header("Server-Timing", header);
+      else if (typeof response.setHeader === "function")
+        response.setHeader("Server-Timing", header);
     };
     return new Observable((subscriber) =>
       timings.run(store, () =>

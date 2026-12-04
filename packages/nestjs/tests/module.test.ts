@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Body, Controller, Inject, Injectable, Module, Post } from "@nestjs/common";
+import { FastifyAdapter } from "@nestjs/platform-fastify";
 import { Test } from "@nestjs/testing";
 import type { INestApplication } from "@nestjs/common";
 import { defineRelations, sql } from "drizzle-orm";
@@ -32,7 +33,10 @@ const engine = createQueryEngine({
 
 // accounts/account.resource.ts: anywhere, plain imports.
 const accountsResource = engine.defineResource("accounts", {
-  query: { scope: (filters, context) => filters.is("org", context.org) },
+  query: {
+    pagination: { maxCount: "exact" },
+    scope: (filters, context) => filters.is("org", context.org),
+  },
 });
 const accountQuery = requestSchema(accountsResource);
 
@@ -58,6 +62,14 @@ class AccountController {
   list(@Body(new ResourceQueryPipe(accountQuery)) request: QueryRequestInput) {
     return this.service.list("a", request);
   }
+
+  // A function validator that throws, as `schema.parse` does.
+  @Post("parsed")
+  parsed(
+    @Body(new ResourceQueryPipe((body) => accountQuery.parse(body))) request: QueryRequestInput,
+  ) {
+    return this.service.list("a", request);
+  }
 }
 
 @Module({
@@ -67,79 +79,111 @@ class AccountController {
 })
 class AccountsModule {}
 
-describe.skipIf(!connectionString)("DrizzleResourceModule", () => {
-  const pool = new Pool({ connectionString });
-  const db = drizzle({ client: pool, relations });
-  let app: INestApplication;
-  let url: string;
+const pool = connectionString ? new Pool({ connectionString }) : undefined;
+const db = drizzle({ client: pool!, relations });
 
-  beforeAll(async () => {
-    await db.execute(sql`create schema ${sql.identifier(namespace.schemaName)}`);
-    await db.execute(
-      sql`create table ${accounts} (id integer primary key, org text not null, name text not null)`,
-    );
-    await db.execute(
-      sql`insert into ${accounts} values (1, 'a', 'ada'), (2, 'b', 'bob'), (3, 'a', 'alan')`,
-    );
-    @Module({ providers: [{ provide: DRIZZLE, useValue: db }], exports: [DRIZZLE] })
-    class DrizzleModule {}
-    const moduleRef = await Test.createTestingModule({
-      imports: [
-        DrizzleResourceModule.forRootAsync({
-          engine,
-          serverTiming: true,
-          imports: [DrizzleModule],
-          inject: [DRIZZLE],
-          useFactory: (database: typeof db) => ({ db: database }),
-        }),
-        AccountsModule,
-      ],
-    }).compile();
-    app = moduleRef.createNestApplication();
-    await app.listen(0);
-    url = await app.getUrl();
-  });
-
-  afterAll(async () => {
-    await app?.close();
-    await db.execute(sql`drop schema if exists ${sql.identifier(namespace.schemaName)} cascade`);
-    await pool.end();
-  });
-
-  const post = (body: unknown) =>
-    fetch(`${url.replace("[::1]", "127.0.0.1")}/accounts/query`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-
-  it("queries through an injected resource, scoped by the context the service passes", async () => {
-    const response = await post({
-      pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "exact" },
-      sorting: [{ key: "id", dir: "asc" }],
-    });
-    expect(response.status).toBe(201);
-    const body = await response.json();
-    expect(body.rows.map((row: { name: string }) => row.name)).toEqual(["ada", "alan"]);
-    expect(body.pageInfo).toMatchObject({ count: "exact", rowCount: 2 });
-  });
-
-  it("writes the time each stage took in a Server-Timing header", async () => {
-    const response = await post({ pagination: { mode: "offset", pageIndex: 1, pageSize: 10 } });
-    expect(response.headers.get("server-timing")).toMatch(/(^|, )ids;dur=[\d.]+/);
-    expect(response.headers.get("server-timing")).toMatch(/(^|, )rows;dur=[\d.]+/);
-  });
-
-  it("answers 400 with the path of every issue for a bad body, never 500", async () => {
-    const response = await post({
-      pagination: { mode: "offset", pageIndex: 0, pageSize: 10 },
-      sorting: [{ key: "secret", dir: "asc" }],
-    });
-    expect(response.status).toBe(400);
-    const body = await response.json();
-    expect(body.message).toBe("Invalid list request");
-    expect(body.issues.map((issue: { path: string }) => issue.path)).toEqual(
-      expect.arrayContaining(["pagination.pageIndex"]),
-    );
-  });
+beforeAll(async () => {
+  if (!pool) return;
+  await db.execute(sql`create schema ${sql.identifier(namespace.schemaName)}`);
+  await db.execute(
+    sql`create table ${accounts} (id integer primary key, org text not null, name text not null)`,
+  );
+  await db.execute(
+    sql`insert into ${accounts} values (1, 'a', 'ada'), (2, 'b', 'bob'), (3, 'a', 'alan')`,
+  );
 });
+
+afterAll(async () => {
+  if (!pool) return;
+  await db.execute(sql`drop schema if exists ${sql.identifier(namespace.schemaName)} cascade`);
+  await pool.end();
+});
+
+const adapters: Array<[string, () => FastifyAdapter | undefined]> = [
+  ["Express", () => undefined],
+  ["Fastify", () => new FastifyAdapter()],
+];
+
+describe.skipIf(!connectionString).each(adapters)(
+  "DrizzleResourceModule on %s",
+  (_name, adapter) => {
+    let app: INestApplication;
+    let url: string;
+
+    beforeAll(async () => {
+      @Module({ providers: [{ provide: DRIZZLE, useValue: db }], exports: [DRIZZLE] })
+      class DrizzleModule {}
+      const moduleRef = await Test.createTestingModule({
+        imports: [
+          DrizzleResourceModule.forRootAsync({
+            engine,
+            serverTiming: true,
+            imports: [DrizzleModule],
+            inject: [DRIZZLE],
+            useFactory: (database: typeof db) => ({ db: database }),
+          }),
+          AccountsModule,
+        ],
+      }).compile();
+      const platform = adapter();
+      app = platform
+        ? moduleRef.createNestApplication(platform)
+        : moduleRef.createNestApplication();
+      await app.listen(0, "127.0.0.1");
+      url = await app.getUrl();
+    });
+
+    afterAll(async () => {
+      await app?.close();
+    });
+
+    const post = (body: unknown, path = "query") =>
+      fetch(`${url.replace("[::1]", "127.0.0.1")}/accounts/${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+    it("queries through an injected resource, scoped by the context the service passes", async () => {
+      const response = await post({
+        pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "exact" },
+        sorting: [{ key: "id", dir: "asc" }],
+      });
+      expect(response.status).toBe(201);
+      const body = await response.json();
+      expect(body.rows.map((row: { name: string }) => row.name)).toEqual(["ada", "alan"]);
+      expect(body.pageInfo).toMatchObject({ count: "exact", rowCount: 2 });
+    });
+
+    it("writes the time each stage took in a Server-Timing header", async () => {
+      const response = await post({ pagination: { mode: "offset", pageIndex: 1, pageSize: 10 } });
+      expect(response.headers.get("server-timing")).toMatch(/(^|, )ids;dur=[\d.]+/);
+      expect(response.headers.get("server-timing")).toMatch(/(^|, )rows;dur=[\d.]+/);
+    });
+
+    it("answers 400 with the path of every issue for a bad body, never 500", async () => {
+      const response = await post({
+        pagination: { mode: "offset", pageIndex: 0, pageSize: 10 },
+        sorting: [{ key: "secret", dir: "asc" }],
+      });
+      expect(response.status).toBe(400);
+      const body = await response.json();
+      expect(body.message).toBe("Invalid list request");
+      expect(body.issues.map((issue: { path: string }) => issue.path)).toEqual(
+        expect.arrayContaining(["pagination.pageIndex"]),
+      );
+    });
+
+    it("answers 400 too when a function validator throws its issues", async () => {
+      const response = await post(
+        { pagination: { mode: "offset", pageIndex: 0, pageSize: 10 } },
+        "parsed",
+      );
+      expect(response.status).toBe(400);
+      const body = await response.json();
+      expect(body.issues.map((issue: { path: string }) => issue.path)).toContain(
+        "pagination.pageIndex",
+      );
+    });
+  },
+);

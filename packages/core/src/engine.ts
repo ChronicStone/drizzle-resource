@@ -1328,16 +1328,17 @@ export function createQueryEngine<
       },
       connect(db: QueryEngineDb, connectOptions: { onQuery?: QueryObserver } = {}) {
         connectEngine(config, db);
+        // Each connect replaces the extra hook of the one before: a second app on the same engine
+        // (one per test, say) never keeps the first one's hook.
         const extra = connectOptions.onQuery;
-        if (extra) {
-          const own = inputConfig.onQuery;
-          config.onQuery = own
+        const own = inputConfig.onQuery;
+        config.onQuery =
+          own && extra
             ? (event) => {
                 own(event);
                 extra(event);
               }
-            : extra;
-        }
+            : (extra ?? own);
       },
       checkIndexes: (checkOptions?: CheckIndexesOptions) =>
         runIndexChecks(indexChecks.targets(), checkOptions),
