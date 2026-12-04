@@ -772,6 +772,16 @@ describe.skipIf(!connectionString)("count modes and guards", () => {
       expect(events[0]).toBe("C:U");
     });
 
+    it("skips the page when the probe finds nothing, with or without a count", async () => {
+      for (const count of ["none", "capped"] as const) {
+        events.length = 0;
+        const result = await search.queryIds({ request: searching("nothing-here", count) });
+        expect(result.ids).toEqual([]);
+        expect(result.pageInfo).toMatchObject({ hasNextPage: false });
+        expect(events).toEqual(["C:U"]);
+      }
+    });
+
     it("runs the probe once when the count and the page both need it", async () => {
       events.length = 0;
       await search.query({ request: searching("zebra", "capped") });

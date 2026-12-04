@@ -496,7 +496,7 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
   });
 
   describe("a count of 0", () => {
-    for (const count of ["exact", "capped"] as const) {
+    for (const count of ["exact", "capped", "none"] as const) {
       it(`${count}: query returns before the page, and so does analyze`, async () => {
         const request = pageRequest({
           pagination: { mode: "offset", pageIndex: 1, pageSize: 25, count },
@@ -504,7 +504,11 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
         });
         fixture.events.length = 0;
         const result = await ordersResource.query({ request });
-        expect((result.pageInfo as { rowCount: number }).rowCount).toBe(0);
+        expect(result.rows).toEqual([]);
+        // With no count asked, the search probe is the count that finds 0.
+        expect((result.pageInfo as { rowCount: number | null }).rowCount).toBe(
+          count === "none" ? null : 0,
+        );
         expect(fixture.events.some((event) => event.stage === "ids")).toBe(false);
         const report = await ordersResource.explain({ request, analyze: true });
         expect(report.stages.some((stage) => stage.stage === "ids")).toBe(false);

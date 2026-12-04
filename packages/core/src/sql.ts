@@ -1323,6 +1323,9 @@ export function createQueryResourceUtils<
           search: "ordinary",
           note: `runs when the probe finds more than ${rows} matches`,
         });
+      } else if (probe.found === 0) {
+        // Nothing matches: the page would read nothing, so it does not run.
+        queriedRows = [];
       } else {
         queriedRows = await fetchPage(
           database,
