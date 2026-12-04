@@ -1,5 +1,25 @@
 # @drizzle-resource/core
 
+## 2.0.0
+
+### Major Changes
+
+- [#53](https://github.com/ChronicStone/drizzle-resource/pull/53) [`5f7bb35`](https://github.com/ChronicStone/drizzle-resource/commit/5f7bb3552a893940ea9abec76b05c90b2851430f) Thanks [@ChronicStone](https://github.com/ChronicStone)! - List requests are now bounded by rows, never by time. A count, a facet or a summary always answers, or throws the database's own error.
+
+  Removed: `query.timeouts` (`count`, `facets`, `summary`), `ResourceQueryTimeoutsConfig` and `search.planBudget`. Delete them; they are type errors now. `pageInfo.reason: "timeout"`, the facet `status: "timeout"`, `summaryStatus` and `executeSummaryQuery().status` are gone from the types, and the Zod and Valibot response schemas reject them. A `statement_timeout` set on your connection still applies and throws like any query.
+
+  Added `query.pagination.maxCount` (`"capped"` by default): the most expensive count a client gets, ordered `none`, `estimated`, `capped`, `exact`. A request that asks for more is lowered, and `pageInfo.count` says which count ran. Offset pages therefore count `capped` by default instead of `exact`: set `pagination: { maxCount: "exact" }` on a resource that shows exact totals. `defineResource` throws when `defaults.pagination.count` is above `maxCount`. `scan({ count: "exact" })` is never lowered. Code that reads `pageInfo.count === "exact"` must handle `capped`.
+
+  A search over trigram-indexed columns spanning the root and a relation now counts its matches through the indexes first (a probe, up to 10,001 rows, or `countCap + 1` for a capped count with a larger cap), and the count and the page follow it. There is no time budget, no retry on another plan, and the plan is the same inside your own transaction. `count: "none"` still runs the probe. Facets and summaries keep the ordinary plan.
+
+  `explain()` drops the `attempt`, `budget`, `final`, `attemptNumber`, `countOutcome`, `timeout` and `failure` fields of `ExplainStage` and gains `search?: "probe" | "indexed" | "ordinary"`. `facets.whenCapped: "skip"` now skips facets only when the count reaches the cap.
+
+### Minor Changes
+
+- [#54](https://github.com/ChronicStone/drizzle-resource/pull/54) [`c8e7879`](https://github.com/ChronicStone/drizzle-resource/commit/c8e78797efc9bc7630b3b9b5ba91becaf9f6882a) Thanks [@ChronicStone](https://github.com/ChronicStone)! - Add `drizzle-resource/nestjs`: `DrizzleResourceModule.forRoot` / `forRootAsync` connect an engine at boot, `forFeature` and `@InjectResource(resource)` inject resources into services, `ResourceQueryPipe` validates a list request with the schema `requestSchema(resource)` gives (Zod, Valibot or Vine) and answers 400 with every issue's path, and `serverTiming: true` writes a `Server-Timing` header with the time of each stage.
+
+  Add `engine.connect(db, { onQuery })`: define the engine with `db: drizzle.mock({ relations })` at module scope, with every type inferred, and attach the real database once it exists. A call made before `connect` throws and says what to do.
+
 ## 1.3.0
 
 ### Minor Changes
