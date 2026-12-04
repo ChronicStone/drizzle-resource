@@ -5,7 +5,7 @@ import { integer, pgSchema, text } from "drizzle-orm/pg-core";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 
-import { createQueryEngine, virtual } from "../index.js";
+import { combineObservers, createQueryEngine, virtual } from "../index.js";
 import type { QueryEvent, QueryRequestInput } from "../index.js";
 
 const connectionString = process.env.TEST_DATABASE_URL;
@@ -80,8 +80,11 @@ describe.skipIf(!connectionString)("engine.connect", () => {
     sorting: [{ key: "id", dir: "asc" }],
   };
 
-  it("says what to do when a query runs before the connection", async () => {
+  it("says what to do when a query or an explain runs before the connection", async () => {
     await expect(resource.query({ request, context: { minId: 2 } })).rejects.toThrow(
+      "call engine.connect(db)",
+    );
+    await expect(resource.explain({ request, context: { minId: 2 } })).rejects.toThrow(
       "call engine.connect(db)",
     );
   });
@@ -125,5 +128,31 @@ describe.skipIf(!connectionString)("engine.connect", () => {
     second.length = 0;
     await resource.query({ request, context: { minId: 1 } });
     expect(second).toEqual([]);
+  });
+
+  it("keeps every hook running when one throws or rejects", async () => {
+    const seen: string[] = [];
+    let unhandled = 0;
+    const count = () => void (unhandled += 1);
+    process.on("unhandledRejection", count);
+    try {
+      engine.connect(db, {
+        onQuery: combineObservers([
+          () => {
+            throw new Error("sync");
+          },
+          () => Promise.reject(new Error("async")),
+          (event) => void seen.push(event.stage),
+        ]),
+      });
+      const result = await resource.query({ request, context: { minId: 1 } });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(result.rows).toHaveLength(3);
+      expect(seen).toContain("ids");
+      expect(unhandled).toBe(0);
+    } finally {
+      process.off("unhandledRejection", count);
+      engine.connect(db);
+    }
   });
 });

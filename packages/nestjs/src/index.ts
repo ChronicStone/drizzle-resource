@@ -13,6 +13,7 @@ import type {
   Provider,
 } from "@nestjs/common";
 import { APP_INTERCEPTOR } from "@nestjs/core";
+import { combineObservers } from "@drizzle-resource/core";
 import type { QueryEvent, QueryObserver } from "@drizzle-resource/core";
 import { Observable } from "rxjs";
 
@@ -98,11 +99,7 @@ export class DrizzleResourceModule {
           const observers = [connection.onQuery, serverTiming ? recordServerTiming : undefined];
           const active = observers.filter((observer) => observer !== undefined);
           engine.connect(connection.db, {
-            onQuery: active.length
-              ? (event) => {
-                  for (const observer of active) observer(event);
-                }
-              : undefined,
+            onQuery: active.length ? combineObservers(active) : undefined,
           });
           return engine;
         },

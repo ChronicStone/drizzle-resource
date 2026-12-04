@@ -33,6 +33,7 @@ import {
   mergeScopeFilters,
 } from "./sql.js";
 import { assertRunnable, connectEngine, defaultDatabase } from "./connection.js";
+import { combineObservers } from "./observe.js";
 import { explainCaptured } from "./explain.js";
 import type { CapturedStatement, QueryEvent, QueryObserver } from "./observe.js";
 import { createQueryFilterBuilder } from "./filters.js";
@@ -743,6 +744,7 @@ export function createQueryEngine<
           summary?: boolean;
         }) => {
           const database = db ?? defaultDatabase(config);
+          assertRunnable(database);
           if (!isPostgresDatabase(database)) {
             throw new Error(
               "explain() needs a PostgreSQL database: it runs EXPLAIN on the statements the engine builds",
@@ -1332,13 +1334,7 @@ export function createQueryEngine<
         // (one per test, say) never keeps the first one's hook.
         const extra = connectOptions.onQuery;
         const own = inputConfig.onQuery;
-        config.onQuery =
-          own && extra
-            ? (event) => {
-                own(event);
-                extra(event);
-              }
-            : (extra ?? own);
+        config.onQuery = own && extra ? combineObservers([own, extra]) : (extra ?? own);
       },
       checkIndexes: (checkOptions?: CheckIndexesOptions) =>
         runIndexChecks(indexChecks.targets(), checkOptions),
