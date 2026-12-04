@@ -307,3 +307,20 @@ export function createStatementObserver(
 
 /** The observer of an engine nobody observes. */
 export const silentObserver: StatementObserver = createStatementObserver("", []);
+
+/**
+ * One observer that calls each of `observers`. A hook that throws, or returns a promise that
+ * rejects, never stops the others and never reaches the request, as for the engine's own hook.
+ */
+export function combineObservers(observers: ReadonlyArray<QueryObserver>): QueryObserver {
+  return (event) => {
+    for (const observer of observers) {
+      try {
+        const returned = (observer as (event: QueryEvent) => unknown)(event);
+        if (returned) void Promise.resolve(returned).catch(() => undefined);
+      } catch {
+        // an observer's error is ignored, like the engine's own hook
+      }
+    }
+  };
+}
