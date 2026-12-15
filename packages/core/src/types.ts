@@ -993,8 +993,13 @@ export interface ResourceQueryFacetsConfig<TField extends string> {
    * statement runs on one CPU; a single-facet statement can use parallel workers, and the
    * statements overlap. Default 100,000.
    *
+   * Above a positive threshold, two kinds of facets still share a statement, which reads the table
+   * once with parallel workers: root columns whose values multiply to at most 4,096 groups
+   * (`pg_stats.n_distinct`) are grouped in one pass, and relation facets on the same foreign key
+   * share one `facet_weights` count per key. `0` keeps every facet in its own statement.
+   *
    * The estimate is the root table's `pg_class.reltuples`, read once per database object and
-   * reused for five minutes (a transaction passed in with `db` reads it once). A request that
+   * reused for five minutes (a transaction passed in with `db` reuses the engine database's). A request that
    * filters or searches on the root table's own columns is judged by the planner's estimate of the
    * rows it matches, so a narrow request keeps the cheaper shared statement; a filter through a
    * relation has no estimate, and the table size decides. `0` always runs facets separately and

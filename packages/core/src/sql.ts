@@ -48,6 +48,7 @@ import type {
 import { decodeCursor, encodeCursor } from "./cursor.js";
 import { pageQueryHooks } from "./plan-hook.js";
 import {
+  estimatePostgresColumnStats,
   estimatePostgresQuery,
   estimatePostgresTableRows,
   isCallerTransaction,
@@ -69,6 +70,12 @@ interface SearchProbe {
 
 /** Most statements of one request that run at the same time when facets are split. */
 const maxSplitStatements = 4;
+
+/**
+ * Most groups a single-pass facet statement may build: the product of the distinct values of its
+ * columns. Below it, summing the groups once per facet costs less than a millisecond.
+ */
+const maxSinglePassGroups = 4_096;
 
 /**
  * Lets `limit` tasks run at a time; the others wait for a slot. After the first failure the ones
@@ -108,6 +115,19 @@ const utilsCache = new WeakMap<
   WeakMap<object, { utils: unknown; onQuery: QueryObserver | undefined }>
 >();
 const scopeFilterNodes = new WeakSet<QueryFilterNode>();
+/** Conditions compared exactly, whatever `filters.caseSensitive` says: `findById`'s own. */
+const exactConditions = new WeakSet<QueryFilterCondition>();
+
+/**
+ * Compare this condition exactly, as stored, even on a text column outside
+ * `filters.caseSensitive`. `findById` marks its ID condition so a text primary key keeps its index.
+ */
+export function markExactCondition<TCondition extends QueryFilterCondition>(
+  condition: TCondition,
+): TCondition {
+  exactConditions.add(condition);
+  return condition;
+}
 const uniqueKeysCache = new WeakMap<PgTable, string[][]>();
 const postgresDialect = new PgDialect();
 
@@ -160,6 +180,137 @@ function buildEmptyPredicate(column: any, text: boolean): SQL {
 function isTextColumn(column: any): boolean {
   const t = column?.columnType;
   return t === "PgVarchar" || t === "PgText" || t === "PgChar" || t === "PgCitext";
+}
+
+/** What a search term can match in one field. */
+type SearchMatch =
+  | { kind: "impossible" }
+  | { kind: "exact"; predicate: SQL }
+  | { kind: "contains" };
+
+const containsMatch: SearchMatch = { kind: "contains" };
+const impossibleMatch: SearchMatch = { kind: "impossible" };
+const integerColumnTypes = new Set([
+  "PgInteger",
+  "PgSmallInt",
+  "PgBigInt53",
+  "PgBigInt64",
+  "PgSerial",
+  "PgSmallSerial",
+  "PgBigSerial53",
+  "PgBigSerial64",
+]);
+const uuidText = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Parse the PostgreSQL `LIKE` pattern `%${normalized}%` (default escape `\`) into:
+ * - `literals`: every character that must appear literally in any matching string
+ * - `minLength`: minimum length a matching string must have (`literals.length` + unescaped `_`)
+ * - `hasWildcard`: whether `normalized` itself holds any `%`, `_` or `\`
+ * - `regex`: an exact JS RegExp matching the same strings as PostgreSQL `LIKE`
+ */
+function parseLikePattern(normalized: string) {
+  const full = `%${normalized}%`;
+  let literals = "";
+  let minLength = 0;
+  let regexSrc = "";
+  for (let i = 0; i < full.length; i++) {
+    const ch = full[i]!;
+    if (ch === "\\" && i + 1 < full.length) {
+      const escaped = full[++i]!;
+      literals += escaped;
+      minLength += 1;
+      regexSrc += escaped.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      continue;
+    }
+    if (ch === "%") {
+      regexSrc += ".*";
+      continue;
+    }
+    if (ch === "_") {
+      minLength += 1;
+      regexSrc += ".";
+      continue;
+    }
+    literals += ch;
+    minLength += 1;
+    regexSrc += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return {
+    literals,
+    minLength,
+    hasWildcard: /[%_\\]/.test(normalized),
+    regex: new RegExp(`^${regexSrc}$`, "s"),
+  };
+}
+
+/**
+ * What a substring search, `lower(column::text) like '%term%'`, can match in a PostgreSQL column
+ * whose text form is fixed: a `uuid` prints as 36 lowercase hex digits and dashes, an integer as
+ * digits after an optional minus sign, a boolean as `true` or `false`, an enum as one of its
+ * labels. A term those forms cannot contain matches no row (`impossible`); a term that names whole
+ * values becomes an equality the column's index can answer (`exact`). LIKE wildcards (`%`, `_`,
+ * `\`) are respected: literal characters (such as `@` in `alice_smith@example.com`) still rule out
+ * impossible column types without false pruning when a wildcard could match.
+ */
+function classifySearchField(entry: FieldRegistryEntry, value: string): SearchMatch {
+  const column = entry.column;
+  if (entry.virtual || !is(column, PgColumn) || isArrayColumn(column)) return containsMatch;
+  const normalized = normalizeString(value);
+  if (normalized.length === 0) return containsMatch;
+  const { literals, minLength, hasWildcard, regex } = parseLikePattern(normalized);
+  const type = column.columnType;
+  if (type === "PgUUID") {
+    if (minLength > 36 || /[^0-9a-f-]/.test(literals)) return impossibleMatch;
+    return !hasWildcard && uuidText.test(normalized)
+      ? { kind: "exact", predicate: eq(column, normalized) }
+      : containsMatch;
+  }
+  if (integerColumnTypes.has(type)) {
+    return /^-?[0-9]*$/.test(literals) ? containsMatch : impossibleMatch;
+  }
+  if (type === "PgBoolean") {
+    const yes = hasWildcard ? regex.test("true") : "true".includes(normalized);
+    const no = hasWildcard ? regex.test("false") : "false".includes(normalized);
+    if (yes && no) return { kind: "exact", predicate: isNotNull(column) };
+    if (yes) return { kind: "exact", predicate: sql`${column} = true` };
+    if (no) return { kind: "exact", predicate: sql`${column} = false` };
+    return impossibleMatch;
+  }
+  if (type === "PgEnumColumn" || type === "PgEnumObjectColumn") {
+    const labels = ((column as { enumValues?: unknown }).enumValues ?? []) as unknown[];
+    // `lower()` folds non-ASCII letters by the database's locale, which JavaScript cannot repeat:
+    // only printable ASCII labels are matched here.
+    if (
+      labels.length === 0 ||
+      !labels.every((label) => typeof label === "string" && /^[ -~]*$/.test(label))
+    )
+      return containsMatch;
+    const matched = (labels as string[]).filter((label) =>
+      hasWildcard ? regex.test(label.toLowerCase()) : label.toLowerCase().includes(normalized),
+    );
+    if (matched.length === 0) return impossibleMatch;
+    return {
+      kind: "exact",
+      predicate: matched.length === 1 ? eq(column, matched[0]) : inArray(column, matched),
+    };
+  }
+  return containsMatch;
+}
+
+/** Whether an index can find `column`'s values: a unique key or a B-tree index starts with it. */
+function columnStartsIndex(table: unknown, column: unknown) {
+  if (!is(table, PgTable) || !is(column, PgColumn)) return false;
+  if (getUniqueKeys(table).some((key) => key[0] === column.name)) return true;
+  return getTableConfig(table).indexes.some(({ config: index }) => {
+    const first = index.columns[0];
+    return (
+      !index.where &&
+      (index.method ?? "btree") === "btree" &&
+      is(first, IndexedColumn) &&
+      first.name === column.name
+    );
+  });
 }
 
 function normalizeScopeInput<TField extends string>(
@@ -328,6 +479,14 @@ function stripFacetKeyFromNode(
     ...node,
     children,
   };
+}
+
+/** Whether a condition of the request, outside its scope, filters on `key`. */
+function filtersReference(nodes: readonly QueryFilterNode[], key: string): boolean {
+  return nodes.some((node) => {
+    if (scopeFilterNodes.has(node)) return false;
+    return node.type === "condition" ? node.key === key : filtersReference(node.children, key);
+  });
 }
 
 function applyFacetMode(request: QueryRequest, facet: QueryFacetRequest): QueryRequest {
@@ -606,6 +765,9 @@ export function createQueryResourceUtils<
     };
   }
   const rootTable = (config.schema as any)[resource.key];
+  // A caller's transaction runs on the engine's database: it reuses that database's catalog reads
+  // (trigram indexes, row estimates, column statistics) instead of reading them once per transaction.
+  const catalogKey: object = isCallerTransaction(database) ? defaultDatabase(config) : database;
   const uniqueRootId = columnsAreUnique(rootTable, [rootTable.id]) && rootTable.id.notNull;
   const indexedSearchColumns = new Set<PgColumn>();
   const searchPlans = new WeakMap<QueryRequest, Promise<void>>();
@@ -623,7 +785,7 @@ export function createQueryResourceUtils<
   function buildScalarCondition(column: any, condition: QueryFilterCondition): SQL {
     const text = isTextColumn(column) || resolveField(condition.key)?.virtual?.kind === "text";
     const caseSensitiveFields: ReadonlySet<string> = resource.queryConfig.filters.caseSensitive;
-    const caseSensitive = caseSensitiveFields.has(condition.key);
+    const caseSensitive = caseSensitiveFields.has(condition.key) || exactConditions.has(condition);
     function matchValues(values: unknown[]): SQL {
       if (values.length > 1 && values.every((value) => typeof value === "string")) {
         return text && !caseSensitive
@@ -775,26 +937,68 @@ export function createQueryResourceUtils<
     return pending;
   }
 
+  /**
+   * The searched fields that can match the term, each with its exact predicate when the term names
+   * whole values (see `classifySearchField`). `undefined` when a field is unknown.
+   */
+  function searchTargets(search: QueryRequest["search"]) {
+    const targets: Array<{ entry: FieldRegistryEntry; exact?: SQL }> = [];
+    for (const field of search.fields) {
+      const entry = resolveField(field);
+      if (!entry) return undefined;
+      const match = classifySearchField(entry, search.value);
+      if (match.kind === "impossible") continue;
+      targets.push({ entry, exact: match.kind === "exact" ? match.predicate : undefined });
+    }
+    return targets;
+  }
+
+  /** A search no searched field can match: the request matches no row at all. */
+  function searchIsImpossible(request: QueryRequest) {
+    const { search } = request;
+    return (
+      search.value.length > 0 && search.fields.length > 0 && searchTargets(search)?.length === 0
+    );
+  }
+
+  /**
+   * Whether every target can be its own union branch over an index: a trigram index for a
+   * substring, a B-tree for an exact value. `trigram` is false while the indexes are unknown.
+   */
+  function indexableTargets(
+    targets: Array<{ entry: FieldRegistryEntry; exact?: SQL }>,
+    trigram: (column: PgColumn) => boolean,
+  ) {
+    return (
+      targets.some(({ entry }) => entry.source === "root") &&
+      new Set(targets.map(({ entry }) => entry.tableName)).size > 1 &&
+      targets.every(
+        ({ entry, exact }) =>
+          !entry.isManyPath &&
+          is(entry.column, PgColumn) &&
+          (exact
+            ? columnStartsIndex(config.schema[entry.tableName], entry.column)
+            : isTextColumn(entry.column) && trigram(entry.column)),
+      )
+    );
+  }
+
   async function planSearch(request: QueryRequest) {
     const { search } = request;
-    const entries = search.fields.flatMap((field) => {
-      const entry = resolveField(field);
-      return entry && !entry.isManyPath && is(entry.column, PgColumn) && isTextColumn(entry.column)
-        ? [entry]
-        : [];
-    });
-    if (
-      entries.length !== search.fields.length ||
-      !entries.some((entry) => entry.source === "root") ||
-      new Set(entries.map((entry) => entry.tableName)).size < 2
-    )
-      return;
+    const targets = searchTargets(search);
+    if (!targets || !indexableTargets(targets, () => true)) return;
+    const entries = targets.filter(({ exact }) => !exact).map(({ entry }) => entry);
     const tables = new Set(
       entries.map((entry) => config.schema[entry.tableName]).filter((table) => is(table, PgTable)),
     );
     await Promise.all(
       [...tables].map(async (table) => {
-        const indexed = await probePostgresSearch(database, table, { observer, request });
+        const indexed = await probePostgresSearch(
+          database,
+          table,
+          { observer, request },
+          catalogKey,
+        );
         for (const entry of entries) {
           const column = entry.column as PgColumn;
           if (config.schema[entry.tableName] === table && indexed.has(column.name))
@@ -821,13 +1025,19 @@ export function createQueryResourceUtils<
     if (known) return known;
     const limit = probeLimit(request.pagination.count, countCap());
     const probeRequest = { ...request };
-    indexedSearchRequests.add(probeRequest);
     branchLimits.set(probeRequest, limit);
+    // Every branch selects distinct roots that pass the filters, and the union removes repeats:
+    // the matches are counted straight from it, without reading the root table again.
+    const union = buildIndexedSearchUnion(probeRequest)!;
+    const statement = sql`select count(*) as "rowCount" from (${union} limit ${limit}) as "probe_matching_ids"`;
     const pending = Promise.resolve(
-      observer.run(
+      observer.raw(
         "count",
         request,
-        buildCappedCountQuery(probeRequest, database, limit),
+        statement,
+        (database as any).execute(statement, "objects") as PromiseLike<
+          Array<{ rowCount: unknown }>
+        >,
         observer.dry
           ? {
               dry: [{ rowCount: limit }],
@@ -849,10 +1059,12 @@ export function createQueryResourceUtils<
     if (request && indexedSearchRequests.has(request)) return compileIndexedSearch(request);
     const predicates: SQL[] = [];
     const related = new Map<string, { entry: FieldRegistryEntry; predicates: SQL[] }>();
-    for (const field of search.fields) {
-      const entry = resolveField(field);
-      if (!entry) return sql`true`;
-      const predicate = buildSearchCondition(entry, search.value);
+    const targets = searchTargets(search);
+    if (!targets) return sql`true`;
+    // Every field was ruled out by its type: nothing matches. An empty field list still matches all.
+    if (targets.length === 0 && search.fields.length > 0) return sql`false`;
+    for (const { entry, exact } of targets) {
+      const predicate = exact ?? buildSearchCondition(entry, search.value);
       const path = entry.relationPath.at(-1)?.path;
       if (path === undefined) predicates.push(predicate);
       else {
@@ -877,25 +1089,27 @@ export function createQueryResourceUtils<
   }
 
   function compileIndexedSearch(request: QueryRequest) {
+    const union = buildIndexedSearchUnion(request);
+    return union === undefined ? undefined : inArray(rootTable.id, sql`(${union})`);
+  }
+
+  /**
+   * One branch per field that can match, each through its own index, joined by UNION: the roots
+   * that match the search and pass the filters. Fields the term cannot match have no branch.
+   */
+  function buildIndexedSearchUnion(request: QueryRequest) {
     const { search } = request;
-    const entries = search.fields.map(resolveField);
+    const targets = searchTargets(search);
     const indexed =
       uniqueRootId &&
+      targets !== undefined &&
       /[\p{L}\p{N}]{3}/u.test(search.value) &&
-      new Set(entries.map((entry) => entry?.tableName)).size > 1 &&
-      entries.some((entry) => entry?.tableName === resource.key) &&
-      entries.every(
-        (entry) =>
-          entry &&
-          !entry.isManyPath &&
-          is(entry.column, PgColumn) &&
-          indexedSearchColumns.has(entry.column) &&
-          preservesRootCardinality(entry.outerJoinSteps),
-      );
+      indexableTargets(targets, (column) => indexedSearchColumns.has(column)) &&
+      targets.every(({ entry }) => preservesRootCardinality(entry.outerJoinSteps));
     if (!indexed) return undefined;
     const filter = compileFilterNode(normalizeFilters(request.filters));
     const limit = branchLimits.get(request);
-    const branches = entries.map((entry) => {
+    const branches = targets.map(({ entry, exact }) => {
       const joins = buildOuterJoins(resource, {
         ...request,
         sorting: [],
@@ -914,14 +1128,14 @@ export function createQueryResourceUtils<
             database,
             config.schema,
             entry!,
-            buildSearchCondition(entry!, search.value),
+            exact ?? buildSearchCondition(entry!, search.value),
             entry!.relationPath.length ? 0 : -1,
           ),
         ),
       );
       return sql`(${limit === undefined ? query : query.limit(limit)})`;
     });
-    return inArray(rootTable.id, sql`(${sql.join(branches, sql` union `)})`);
+    return sql.join(branches, sql` union `);
   }
 
   function compileOrderBy(
@@ -996,7 +1210,8 @@ export function createQueryResourceUtils<
     const field = resolveField(node.key);
     if (field?.source !== "root" || field.virtual || !is(field.column, PgColumn)) return false;
     const caseSensitive: ReadonlySet<string> = resource.queryConfig.filters.caseSensitive;
-    if (isTextColumn(field.column) && !caseSensitive.has(node.key)) return false;
+    if (isTextColumn(field.column) && !caseSensitive.has(node.key) && !exactConditions.has(node))
+      return false;
     const values = Array.isArray(node.value) ? node.value : [node.value];
     return (
       values.length <= pageSize &&
@@ -1116,6 +1331,12 @@ export function createQueryResourceUtils<
     const mode = request.pagination.count;
     if (mode === "none") return { count: "none", rowCount: null };
     await prepareSearch(request);
+    // No searched field can hold the term: nothing to count.
+    if (!observer.dry && searchIsImpossible(request)) {
+      return mode === "exact"
+        ? { count: "exact", rowCount: 0 }
+        : { count: "capped", rowCount: 0, exact: true };
+    }
     const cap = countCap();
     if (mode === "estimated") {
       const estimate = await estimateRowCount(request);
@@ -1217,10 +1438,19 @@ export function createQueryResourceUtils<
     request,
     rowCount: knownRowCount,
     pageCount,
+    countFrom,
+    slots,
   }: {
     request: QueryRequest;
     rowCount?: number;
     pageCount?: QueryPageCount;
+    /**
+     * A count another statement is computing, such as the facets' grouping sets: the page overlaps
+     * it. `undefined` from it means that statement carried no count, so the page resolves its own.
+     */
+    countFrom?: Promise<QueryPageCount | undefined>;
+    /** The statement slots of the page this belongs to, so overlapping statements share a limit. */
+    slots?: StatementSlots;
   }) {
     await prepareSearch(request);
     const pageSize = request.pagination.pageSize <= 0 ? 25 : request.pagination.pageSize;
@@ -1233,35 +1463,54 @@ export function createQueryResourceUtils<
         ? !request.pagination.cursor
         : request.pagination.pageIndex === 1;
     const mode = request.pagination.count;
+    // An AND condition on a unique key bounds the result to at most one page: no page after it.
+    const bounded =
+      firstPage && direct && request.filters.some((node) => fitsUniqueLookup(node, pageSize));
     const inferCount =
-      mode === "exact" &&
-      knownRowCount === undefined &&
-      pageCount === undefined &&
-      firstPage &&
-      direct &&
-      request.filters.some((node) => fitsUniqueLookup(node, pageSize));
+      mode === "exact" && knownRowCount === undefined && pageCount === undefined && bounded;
     let count: QueryPageCount =
       pageCount ??
       (mode === "exact" && knownRowCount !== undefined
         ? { count: "exact", rowCount: knownRowCount }
         : { count: "none", rowCount: null });
     const countKnown = pageCount !== undefined || (mode === "exact" && knownRowCount !== undefined);
-    if (!countKnown && mode !== "none" && !inferCount) count = await resolveCount(request);
-    if (isExactCount(count) && count.rowCount === 0) {
-      return {
-        ids: [],
-        pageInfo:
-          request.pagination.mode === "cursor"
-            ? { mode: "cursor" as const, pageSize, nextCursor: null, ...count }
-            : {
-                mode: "offset" as const,
-                pageIndex: request.pagination.pageIndex,
-                pageSize,
-                hasNextPage: false,
-                ...count,
-              },
-      };
+    const emptyPage = (found: QueryPageCount) => ({
+      ids: [],
+      pageInfo:
+        request.pagination.mode === "cursor"
+          ? { mode: "cursor" as const, pageSize, nextCursor: null, ...found }
+          : {
+              mode: "offset" as const,
+              pageIndex: request.pagination.pageIndex,
+              pageSize,
+              hasNextPage: false,
+              ...found,
+            },
+    });
+    // No searched field can hold the term: nothing matches, and nothing runs.
+    if (!observer.dry && searchIsImpossible(request)) {
+      return emptyPage(
+        countKnown || mode === "none"
+          ? count
+          : mode === "exact"
+            ? { count: "exact", rowCount: 0 }
+            : { count: "capped", rowCount: 0, exact: true },
+      );
     }
+    const steered = steeredSearches.has(request) && !inferCount;
+    let pendingCount: Promise<QueryPageCount> | undefined;
+    if (!countKnown && mode !== "none" && !inferCount) {
+      const counting = () =>
+        countFrom
+          ? countFrom.then((found) => found ?? resolveCount(request))
+          : resolveCount(request);
+      // The count and the page do not depend on each other: they run at the same time, on two
+      // connections. Not in a caller's transaction (one connection), nor in a dry run (statements
+      // are captured in run order), nor for a steered search, whose probe decides the page plan.
+      if (!steered && !observer.dry && !isCallerTransaction(database)) pendingCount = counting();
+      else count = await counting();
+    }
+    if (isExactCount(count) && count.rowCount === 0) return emptyPage(count);
 
     const cursorSelection =
       request.pagination.mode === "cursor"
@@ -1277,9 +1526,13 @@ export function createQueryResourceUtils<
       request.pagination.mode === "offset"
         ? (Math.max(request.pagination.pageIndex, 1) - 1) * pageSize
         : 0;
-    // Only a count that is exact tells whether a next page exists; every other page looks ahead.
+    // Only a count that is exact tells whether a next page exists; every other page looks ahead,
+    // and so does a page that runs before its count is known.
     const needsLookahead =
-      request.pagination.mode === "cursor" || (!isExactCount(count) && !inferCount);
+      !bounded &&
+      (request.pagination.mode === "cursor" ||
+        pendingCount !== undefined ||
+        (!isExactCount(count) && !inferCount));
     // The search plan is read while the query is built, so each plan builds the query again.
     const fetchPage = async (db: QueryEngineDb, planned: QueryRequest) => {
       const whereClause = buildWhereClause(planned);
@@ -1313,7 +1566,7 @@ export function createQueryResourceUtils<
     // stop after one page. The probe was already run by the count, or runs here for a page without
     // one. Rows after a cursor are some of the matches, so "few" stays true for them.
     let queriedRows: any[];
-    if (steeredSearches.has(request) && !inferCount) {
+    if (steered) {
       const probe = await probeSearch(request);
       const indexedRequest = { ...request };
       indexedSearchRequests.add(indexedRequest);
@@ -1342,6 +1595,18 @@ export function createQueryResourceUtils<
           probe.found <= indexedSearchPageRows ? indexedRequest : request,
         );
       }
+    } else if (pendingCount) {
+      const page = slots
+        ? slots.run(() => fetchPage(database, request))
+        : fetchPage(database, request);
+      // Both settle before the page returns: no statement of this request outlives it, so an
+      // `onQuery` hook sees every statement before the response. A count of 0 drops the rows.
+      const [counted, rows] = await Promise.allSettled([pendingCount, page]);
+      if (counted.status === "rejected") throw counted.reason;
+      if (rows.status === "rejected") throw rows.reason;
+      count = counted.value;
+      if (isExactCount(count) && count.rowCount === 0) return emptyPage(count);
+      queriedRows = rows.value ?? [];
     } else {
       queriedRows = await fetchPage(database, request);
     }
@@ -1497,6 +1762,37 @@ export function createQueryResourceUtils<
     );
   }
 
+  /**
+   * The plans a statement may run on for a steered search: the indexed one when the probe found at
+   * most `indexedSearchPageRows` matches, else the ordinary one. A dry run cannot know what the
+   * probe finds, so it builds both, and `explain` runs the one the probe selects.
+   */
+  async function withSearchPlan<TResult>(
+    request: QueryRequest,
+    planned: QueryRequest,
+    run: (planned: QueryRequest) => Promise<TResult>,
+  ): Promise<TResult> {
+    if (!steeredSearches.has(request)) return run(planned);
+    const probe = await probeSearch(request);
+    const indexed = { ...planned };
+    indexedSearchRequests.add(indexed);
+    if (!observer.dry) return run(probe.found <= indexedSearchPageRows ? indexed : planned);
+    const rows = indexedSearchPageRows.toLocaleString("en-US");
+    const from = observer.captured();
+    await run(indexed);
+    const between = observer.captured();
+    const result = await run(planned);
+    observer.annotate(from, between, {
+      search: "indexed",
+      note: `runs when the probe finds at most ${rows} matches`,
+    });
+    observer.annotate(between, observer.captured(), {
+      search: "ordinary",
+      note: `runs when the probe finds more than ${rows} matches`,
+    });
+    return result;
+  }
+
   async function executeSummaryQuery({
     request,
     summary,
@@ -1507,7 +1803,8 @@ export function createQueryResourceUtils<
     includeCount?: boolean;
   }) {
     const aggregateRequest = { ...request, sorting: [] };
-    await prepareSearch(aggregateRequest);
+    // The search plan is the request's own: its probe is shared with the page that follows.
+    await prepareSearch(request);
     const selection = resolveSummarySelection(
       rootTable,
       config.models?.[resource.key],
@@ -1521,20 +1818,24 @@ export function createQueryResourceUtils<
       : selection;
     const joins = buildOuterJoins(resource, aggregateRequest);
     const direct = preservesRootCardinality(joins);
-    const query = (database as any).select(selected).from(rootTable);
-    const rows = (await observer.run(
-      "summary",
-      request,
-      direct
-        ? joinRelationSteps(query, config.schema, joins).where(buildWhereClause(aggregateRequest))
-        : query.where(inArray(rootTable.id, buildMatchingIdsSelect(aggregateRequest))),
-      observer.dry
-        ? {
-            dry: [{ ...(includeCount ? { [countKey]: dryExactCount } : {}) }],
-            carriesCount: includeCount,
-          }
-        : undefined,
-    )) as Array<Record<string, unknown>>;
+    // A steered search with few matches aggregates them through the trigram indexes, as the page
+    // does. With none, the statement still runs: its aggregates keep their SQL types over 0 rows.
+    const rows = await withSearchPlan(request, aggregateRequest, async (planned) => {
+      const query = (database as any).select(selected).from(rootTable);
+      return (await observer.run(
+        "summary",
+        request,
+        direct
+          ? joinRelationSteps(query, config.schema, joins).where(buildWhereClause(planned))
+          : query.where(inArray(rootTable.id, buildMatchingIdsSelect(planned))),
+        observer.dry
+          ? {
+              dry: [{ ...(includeCount ? { [countKey]: dryExactCount } : {}) }],
+              carriesCount: includeCount,
+            }
+          : undefined,
+      )) as Array<Record<string, unknown>>;
+    });
     if (rows.length !== 1) throw new Error("Summary query must return exactly one aggregate row");
     const row = rows[0]!;
     const rowCount = includeCount ? (row[countKey] as number) : undefined;
@@ -1556,39 +1857,84 @@ export function createQueryResourceUtils<
     const mode = request.pagination.count;
     const approximate = mode === "capped" || mode === "estimated";
     const facets = request.facets ?? [];
-    // Split facets and the count that runs next to them share one limit.
+    // Split facets, the count and the page that run next to them share one limit.
     const slots = createStatementSlots(isCallerTransaction(database) ? 1 : maxSplitStatements);
+    await prepareSearch(request);
+    // The page does not wait for the facets: it overlaps them, and takes the count they carry
+    // when it arrives. Not in a caller's transaction (one connection), in a dry run (captured in
+    // run order), or for a steered search, whose probe decides every plan first.
+    const overlap =
+      facets.length > 0 &&
+      !observer.dry &&
+      !isCallerTransaction(database) &&
+      !steeredSearches.has(request);
+    type Aggregates = QueryFacetsResponse & { rowCount?: number; pageCount?: QueryPageCount };
+    const carried = (found: Aggregates): QueryPageCount | undefined =>
+      found.pageCount ??
+      (mode === "exact" && found.rowCount !== undefined
+        ? { count: "exact", rowCount: found.rowCount }
+        : undefined);
     let pageCount: QueryPageCount | undefined;
-    let aggregates:
-      | (QueryFacetsResponse & { rowCount?: number; pageCount?: QueryPageCount })
-      | undefined;
+    let aggregates: Aggregates | undefined;
+    let page: Awaited<ReturnType<typeof executeIdsQuery>> | undefined;
     if (facets.length === 0) {
       aggregates = undefined;
     } else if (!approximate) {
-      aggregates = await resolveAggregates({
+      const aggregating = resolveAggregates({
         request,
         facets,
         knownRowCount: rowCount,
         includeCount: mode === "exact" && rowCount === undefined,
         slots,
       });
+      if (overlap) {
+        [aggregates, page] = await Promise.all([
+          aggregating,
+          executeIdsQuery({
+            request,
+            rowCount,
+            countFrom: rowCount === undefined ? aggregating.then(carried) : undefined,
+            slots,
+          }),
+        ]);
+      } else {
+        aggregates = await aggregating;
+      }
     } else if (resource.queryConfig.facets.whenCapped === "skip") {
       // Facets are the expensive part, so the count decides first whether they run at all.
       pageCount = await resolveCount(request);
-      aggregates = isAboveCap(pageCount, countCap())
-        ? { facets: skippedFacets(facets) }
-        : await resolveAggregates({ request, facets, slots });
+      if (isAboveCap(pageCount, countCap())) {
+        aggregates = { facets: skippedFacets(facets) };
+      } else if (overlap) {
+        [aggregates, page] = await Promise.all([
+          resolveAggregates({ request, facets, slots, pageCount }),
+          executeIdsQuery({ request, pageCount, slots }),
+        ]);
+      } else {
+        aggregates = await resolveAggregates({ request, facets, slots, pageCount });
+      }
     } else {
-      [pageCount, aggregates] = await Promise.all([
-        slots.run(() => resolveCount(request)),
-        resolveAggregates({ request, facets, slots }),
-      ]);
+      const counting = slots.run(() => resolveCount(request));
+      if (overlap) {
+        [pageCount, aggregates, page] = await Promise.all([
+          counting,
+          resolveAggregates({ request, facets, slots }),
+          executeIdsQuery({ request, countFrom: counting, slots }),
+        ]);
+      } else {
+        [pageCount, aggregates] = await Promise.all([
+          counting,
+          resolveAggregates({ request, facets, slots }),
+        ]);
+      }
     }
-    const { ids, pageInfo } = await executeIdsQuery({
-      request,
-      rowCount: rowCount ?? aggregates?.rowCount,
-      pageCount: pageCount ?? aggregates?.pageCount,
-    });
+    const { ids, pageInfo } =
+      page ??
+      (await executeIdsQuery({
+        request,
+        rowCount: rowCount ?? aggregates?.rowCount,
+        pageCount: pageCount ?? aggregates?.pageCount,
+      }));
     const rows =
       ids.length === 0 ? [] : await executeRowsQuery({ ids, request, relations, projection });
     return { rows, pageInfo, ...(aggregates ? { facets: aggregates.facets } : {}) };
@@ -1598,23 +1944,46 @@ export function createQueryResourceUtils<
     request,
     facets,
     knownRowCount,
+    pageCount: knownCount,
     includeCount = false,
     slots = createStatementSlots(isCallerTransaction(database) ? 1 : maxSplitStatements),
   }: {
     request: QueryRequest;
     facets: QueryFacetRequest[];
     knownRowCount?: number;
+    /** The page's count, when it was resolved before the facets. */
+    pageCount?: QueryPageCount;
     includeCount?: boolean;
     slots?: StatementSlots;
   }): Promise<QueryFacetsResponse & { rowCount?: number; pageCount?: QueryPageCount }> {
     await prepareSearch(request);
     let rowCount: number | undefined;
     const results: QueryFacetsResponse["facets"] = [];
+    const missing = new Map<number, number>();
+    // What is already known about the matches decides which facets run, and on which plan.
+    const impossible = !observer.dry && searchIsImpossible(request);
+    const probe =
+      steeredSearches.has(request) && !impossible ? await probeSearch(request) : undefined;
+    const knownEmpty =
+      !observer.dry &&
+      (impossible ||
+        knownRowCount === 0 ||
+        (knownCount !== undefined && isExactCount(knownCount) && knownCount.rowCount === 0) ||
+        probe?.found === 0);
+    // A probe that found few matches bounds every facet that keeps the request's filters: those
+    // facets read the matches through the trigram indexes, as the page does.
+    const steer = probe !== undefined && (observer.dry || probe.found <= indexedSearchPageRows);
+    if (knownEmpty && includeCount) {
+      rowCount = 0;
+      includeCount = false;
+    } else if (probe && !observer.dry && steer && includeCount && !probe.truncated) {
+      // The probe stopped before its limit: it counted every match already.
+      rowCount = probe.found;
+      includeCount = false;
+    }
     const plans = facets.flatMap((facet, index) => {
-      const scopedRequest = applyFacetMode(request, {
-        ...facet,
-        mode: facet.mode ?? "exclude-self",
-      });
+      const mode = facet.mode ?? "exclude-self";
+      const scopedRequest = applyFacetMode(request, { ...facet, mode });
       const entry = resolveField(facet.key);
       const limit = facet.limit && facet.limit > 0 ? facet.limit : undefined;
       const cursor =
@@ -1632,15 +2001,40 @@ export function createQueryResourceUtils<
         return [];
       }
 
-      const { joins: steps, where } = buildAggregatePlan(scopedRequest, entry.relationPath);
-      const unique = preservesRootCardinality(steps);
-      return [
-        {
+      // An exclude-self facet whose key no condition of the request names keeps every filter:
+      // it counts the same rows as the page.
+      const keepsFilters = mode === "include-self" || !filtersReference(request.filters, facet.key);
+      if (knownEmpty && (keepsFilters || impossible)) {
+        // Nothing matches: every bucket would be empty, so nothing runs.
+        results[index] = {
+          key: facet.key,
+          status: "ok",
+          options: [],
+          nextCursor: limit === undefined ? undefined : null,
+          total: 0,
+        };
+        if (facet.missing) missing.set(index, 0);
+        return [];
+      }
+      const variants: Array<"indexed" | "ordinary" | undefined> =
+        steer && keepsFilters
+          ? observer.dry
+            ? ["indexed", "ordinary"]
+            : ["indexed"]
+          : [undefined];
+      return variants.map((variant) => {
+        const planned = variant === "indexed" ? { ...scopedRequest } : scopedRequest;
+        if (variant === "indexed") indexedSearchRequests.add(planned);
+        const { joins: steps, where } = buildAggregatePlan(planned, entry.relationPath);
+        const unique = preservesRootCardinality(steps);
+        return {
           facet,
           index,
           entry,
           limit,
           offset,
+          scopedRequest: planned,
+          variant,
           joins: steps,
           // Buckets count the rows that hold the faceted relation; `missing` counts the others.
           inner: new Set(entry.relationPath.map((step) => step.path)),
@@ -1650,12 +2044,39 @@ export function createQueryResourceUtils<
             unique && is(entry.column, PgColumn) && !facet.search
               ? postgresDialect.sqlToQuery(where ?? sql`true`)
               : undefined,
-        },
-      ];
+        };
+      });
     });
+    type Plan = (typeof plans)[number];
+
+    /** How a dry run labels a facet statement that the probe may or may not select. */
+    function variantOptions(plan: Plan) {
+      if (!observer.dry || plan.variant === undefined) return {};
+      const rows = indexedSearchPageRows.toLocaleString("en-US");
+      return {
+        search: plan.variant,
+        note:
+          plan.variant === "indexed"
+            ? `runs when the probe finds at most ${rows} matches`
+            : `runs when the probe finds more than ${rows} matches`,
+      };
+    }
+
+    function samePredicate(left: Plan, right: Plan) {
+      return (
+        left.predicate !== undefined &&
+        right.predicate !== undefined &&
+        left.variant === right.variant &&
+        left.predicate.sql === right.predicate.sql &&
+        left.predicate.params.length === right.predicate.params.length &&
+        left.predicate.params.every((value, index) =>
+          Object.is(value, right.predicate!.params[index]),
+        )
+      );
+    }
 
     function formatResult(
-      plan: (typeof plans)[number],
+      plan: Plan,
       rows: Array<{ value: unknown; count: unknown; total: unknown }>,
     ) {
       const total = Number(rows[0]?.total ?? 0);
@@ -1675,47 +2096,97 @@ export function createQueryResourceUtils<
       };
     }
 
-    // Only broad reports with an existing exact total pay for a plan estimate. An EXPLAIN
-    // never reads the fact rows. Facets sharing the same foreign key share that estimate.
-    const distinctEstimates = new Map<PgColumn, Promise<number | undefined>>();
-    async function facetSource(plan: (typeof plans)[number]) {
+    // Row estimates, by the predicate they estimate: facets that keep the request's filters share
+    // the estimate that decided the split.
+    const rowEstimates = new Map<string, Promise<number | undefined>>();
+    function estimateRows(target: QueryRequest): Promise<number | undefined> {
+      if (target.filters.length === 0 && target.search.value.length === 0)
+        return estimatePostgresTableRows(database, rootTable, { observer, request }, catalogKey);
+      let key: string | undefined;
+      try {
+        const query = postgresDialect.sqlToQuery(buildWhereClause(target) ?? sql`true`);
+        key = `${query.sql}\u0000${JSON.stringify(query.params)}`;
+      } catch {
+        key = undefined;
+      }
+      const known = key === undefined ? undefined : rowEstimates.get(key);
+      if (known) return known;
+      const pending = estimateMatchingRows(target).then((found) => found?.estimate);
+      if (key !== undefined) rowEstimates.set(key, pending);
+      return pending;
+    }
+
+    /** Distinct values of a root column: `pg_stats.n_distinct`, scaled when it is a fraction. */
+    async function estimateDistinct(column: PgColumn) {
+      const stats = await estimatePostgresColumnStats(
+        database,
+        rootTable,
+        { observer, request },
+        catalogKey,
+      );
+      const found = stats.get(column.name);
+      if (!found) return undefined;
+      if (found.distinct > 0) return found.distinct;
+      const table = await estimatePostgresTableRows(
+        database,
+        rootTable,
+        { observer, request },
+        catalogKey,
+      );
+      return table === undefined ? undefined : -found.distinct * table;
+    }
+
+    /** Whether every filter and searched field of a request is a column of the root row. */
+    function readsRootOnly(target: QueryRequest) {
+      const paths: string[] = [];
+      collectConditionFieldsFromFilters(target.filters, paths);
+      if (target.search.value.length > 0) paths.push(...target.search.fields);
+      return paths.every((path) => {
+        const field = resolveField(path);
+        return field !== undefined && field.source === "root" && !field.isManyPath;
+      });
+    }
+
+    /**
+     * Where a facet's buckets are counted from. A to-one relation facet over many rows with few
+     * distinct keys first counts the rows per key on the root table alone, `facet_weights`, with
+     * the request's root filters, and joins the relation to those weights only: a few hundred
+     * joined rows instead of every matching row. Facets that share the key and filters share it.
+     */
+    const sources = new Map<Plan, ReturnType<typeof buildFacetSource>>();
+    function facetSource(plan: Plan) {
+      let source = sources.get(plan);
+      if (!source) sources.set(plan, (source = buildFacetSource(plan)));
+      return source;
+    }
+    async function buildFacetSource(plan: Plan) {
       const ordinary = {
         count: plan.unique ? sql<number>`count(*)` : sql<number>`count(distinct ${rootTable.id})`,
         from: (query: any, inner: ReadonlySet<string>) =>
           joinRelationSteps(query.from(rootTable), config.schema, plan.joins, inner),
+        where: plan.where,
+        weighted: false,
       };
       const { entry } = plan;
       const [head, ...tail] = entry.relationPath;
       if (
-        knownRowCount === undefined ||
-        knownRowCount < 8_192 ||
         !isPostgresDatabase(database) ||
-        request.filters.length ||
-        request.search.value ||
         !head ||
         !plan.unique ||
         entry.isManyPath ||
         !is(entry.column, PgColumn) ||
         entry.virtual ||
         plan.facet.search ||
+        plan.variant !== undefined ||
         head.sourceColumns.length !== 1 ||
-        head.targetColumns.length !== 1
+        head.targetColumns.length !== 1 ||
+        // A filter through a relation would need its join inside the weights.
+        !readsRootOnly(plan.scopedRequest)
       )
         return ordinary;
       const key = head.sourceColumns[0];
       const target = head.targetColumns[0];
       if (!is(key, PgColumn) || !is(target, PgColumn)) return ordinary;
-      let estimate = distinctEstimates.get(key);
-      if (!estimate) {
-        const distinct = (database as any).select({ key }).from(rootTable).groupBy(key);
-        estimate = estimatePostgresQuery(database, distinct.getSQL(), "Plan Rows", {
-          observer,
-          request,
-        });
-        distinctEstimates.set(key, estimate);
-      }
-      const groups = await estimate;
-      if (groups === undefined || groups <= 0 || groups * 8 > knownRowCount) return ordinary;
       if (
         entry.relationPath.some(
           (step) =>
@@ -1723,12 +2194,17 @@ export function createQueryResourceUtils<
         )
       )
         return ordinary;
+      const rows = knownRowCount ?? (await estimateRows(plan.scopedRequest));
+      if (rows === undefined || rows < 8_192) return ordinary;
+      const groups = await estimateDistinct(key);
+      if (groups === undefined || groups <= 0 || groups * 8 > rows) return ordinary;
       const weights = (database as any)
         .select({
           key: sql`${key}`.as("facet_key"),
           weight: sql`count(*)`.as("weight"),
         })
         .from(rootTable)
+        .where(plan.where)
         .groupBy(key)
         .as("facet_weights");
       return {
@@ -1742,10 +2218,13 @@ export function createQueryResourceUtils<
             tail,
             inner,
           ),
+        // The filters are inside the weights: the outer statement reads no root column.
+        where: undefined,
+        weighted: true,
       };
     }
 
-    async function resolveSingle(plan: (typeof plans)[number], db: QueryEngineDb) {
+    async function resolveSingle(plan: Plan, db: QueryEngineDb) {
       const { entry, index, limit, offset, facet } = plan;
       const column = is(entry.column, PgColumn);
       const source = await facetSource(plan);
@@ -1757,7 +2236,7 @@ export function createQueryResourceUtils<
           }),
           plan.inner,
         )
-        .where(and(plan.where, buildFacetValuePredicate(entry.column, facet.search)))
+        .where(and(source.where, buildFacetValuePredicate(entry.column, facet.search)))
         .groupBy(column ? (entry.column as any) : sql`1`);
       const facetBuckets = (db as any).$with(`facet_buckets_${index}`).as(bucketsQuery);
       let facetQuery: any = (db as any)
@@ -1783,12 +2262,14 @@ export function createQueryResourceUtils<
           "facets",
           request,
           facetQuery,
-          observer.dry ? { dry: [], facets: [String(facet.key)] } : undefined,
+          observer.dry
+            ? { dry: [], facets: [String(facet.key)], ...variantOptions(plan) }
+            : undefined,
         ),
       );
     }
 
-    async function resolveGroupingSets(group: typeof plans, db: QueryEngineDb, count = false) {
+    async function resolveGroupingSets(group: Plan[], db: QueryEngineDb, count = false) {
       const first = group[0]!;
       const columns = group.map(({ entry }) => entry.column as PgColumn);
       const selections = Object.fromEntries(
@@ -1807,7 +2288,7 @@ export function createQueryResourceUtils<
           }),
           new Set(group.flatMap((plan) => [...plan.inner])),
         )
-        .where(first.where)
+        .where(source.where)
         .groupBy(
           sql`grouping sets (${sql.join(
             [...columns.map((column) => sql`(${column})`), ...(count ? [sql`() `] : [])],
@@ -1871,6 +2352,7 @@ export function createQueryResourceUtils<
               facets: group.map(({ facet }) => String(facet.key)),
               groupingSets: true,
               carriesCount: count,
+              ...variantOptions(first),
             }
           : undefined,
       );
@@ -1893,21 +2375,91 @@ export function createQueryResourceUtils<
       }
     }
 
-    let groups: Array<typeof plans> = [];
+    /**
+     * Facets on a few low-cardinality root columns, in one statement and one scan: `facet_base`
+     * groups the matching rows by every column at once, an ordinary GROUP BY that PostgreSQL runs
+     * with parallel workers, and each facet then sums that small result (at most
+     * `maxSinglePassGroups` rows) by its own column. GROUPING SETS straight over the table would
+     * run on one CPU, and a statement per facet would read the table once per facet.
+     */
+    async function resolveSinglePass(group: Plan[], db: QueryEngineDb) {
+      const first = group[0]!;
+      const valueSlots = group.map((_, index) => sql.identifier(`value_${index}`));
+      const facetIds = group.map((_, index) => sql.raw(String(index)));
+      const base = sql`select ${sql.join(
+        group.map(({ entry }, index) => sql`${entry.column} as ${valueSlots[index]}`),
+        sql`, `,
+      )}, count(*) as "cnt" from ${rootTable}${first.where ? sql` where ${first.where}` : sql``} group by ${sql.join(
+        group.map((_, index) => sql.raw(String(index + 1))),
+        sql`, `,
+      )}`;
+      const grouped = sql`select "facet_id"."facet", ${sql.join(
+        group.map(
+          (_, index) =>
+            sql`case when "facet_id"."facet" = ${facetIds[index]} then "facet_base".${valueSlots[index]} end as ${valueSlots[index]}`,
+        ),
+        sql`, `,
+      )}, sum("facet_base"."cnt") as "count" from "facet_base" cross join (values ${sql.join(
+        facetIds.map((id) => sql`(${id})`),
+        sql`, `,
+      )}) as "facet_id"("facet") group by ${sql.join(
+        group.map((_, index) => sql.raw(String(index + 1))),
+        sql`, `,
+      )}, ${sql.raw(String(group.length + 1))}`;
+      const ranked = sql`select *, count(*) over (partition by "facet") as "total", row_number() over (partition by "facet" order by "count" desc, ${sql.join(
+        valueSlots.map((slot) => sql`${slot} asc`),
+        sql`, `,
+      )}) as "position" from "facet_groups"`;
+      const wanted = sql.join(
+        group.map((plan, index) =>
+          plan.limit === undefined
+            ? sql`("facet" = ${facetIds[index]})`
+            : sql`("facet" = ${facetIds[index]} and "position" > ${plan.offset} and "position" <= ${plan.offset + plan.limit})`,
+        ),
+        sql` or `,
+      );
+      const statement = sql`with "facet_base" as materialized (${base}), "facet_groups" as (${grouped}), "facet_ranked" as (${ranked}) select * from "facet_ranked" where ${wanted} order by "facet", "position"`;
+      const rows = (await observer.raw(
+        "facets",
+        request,
+        statement,
+        (db as any).execute(statement, "objects") as PromiseLike<Array<Record<string, unknown>>>,
+        observer.dry
+          ? {
+              dry: [],
+              facets: group.map(({ facet }) => String(facet.key)),
+              note: "one scan groups the rows by every facet's column, then each facet sums those groups",
+            }
+          : undefined,
+      )) as Array<Record<string, unknown>>;
+      for (const [index, plan] of group.entries()) {
+        const column = plan.entry.column as PgColumn;
+        results[plan.index] = formatResult(
+          plan,
+          rows
+            .filter((row) => Number(row.facet) === index)
+            .map((row) => {
+              const value = row[`value_${index}`];
+              return {
+                value:
+                  value === null || value === undefined ? value : column.mapFromDriverValue(value),
+                count: row.count,
+                total: row.total,
+              };
+            }),
+        );
+      }
+    }
+
+    let groups: Plan[][] = [];
     for (const plan of plans) {
-      const predicate = plan.predicate;
       const group =
-        predicate &&
+        plan.predicate &&
         groups.find((candidate) => {
           const first = candidate[0]!;
           return (
             candidate.length < 30 &&
-            first.predicate &&
-            first.predicate.sql === predicate.sql &&
-            first.predicate.params.length === predicate.params.length &&
-            first.predicate.params.every((value, index) =>
-              Object.is(value, predicate.params[index]),
-            ) &&
+            samePredicate(first, plan) &&
             first.joins.length === plan.joins.length &&
             first.joins.every((step) => plan.joins.some((other) => step.path === other.path)) &&
             // A shared statement inner-joins every member's relation, which would drop the rows
@@ -1929,6 +2481,7 @@ export function createQueryResourceUtils<
       groups.find(
         ([first]) =>
           first?.predicate &&
+          first.variant === undefined &&
           first.inner.size === 0 &&
           first.predicate.sql === countPredicate.sql &&
           first.predicate.params.length === countPredicate.params.length &&
@@ -1938,28 +2491,114 @@ export function createQueryResourceUtils<
           first.joins.length === countPlan!.joins.length &&
           first.joins.every((step) => countPlan!.joins.some((other) => step.path === other.path)),
       );
+    const { splitAbove } = resource.queryConfig.facets;
     // Statements that share GROUPING SETS run on one CPU. On a big table every facet gets its own
     // statement instead: it can use parallel workers, and the statements overlap.
     async function splitsFacets() {
-      const { splitAbove } = resource.queryConfig.facets;
       if (!isPostgresDatabase(database) || splitAbove === Infinity) return false;
       if (splitAbove <= 0) return true;
-      const table = await estimatePostgresTableRows(database, rootTable, { observer, request });
+      const table = await estimatePostgresTableRows(
+        database,
+        rootTable,
+        { observer, request },
+        catalogKey,
+      );
       if (table === undefined || table <= splitAbove) return false;
       // A request that narrows the table makes the statements read the matching rows only.
       if (request.filters.length === 0 && request.search.value.length === 0) return true;
-      const { estimate } = (await estimateMatchingRows(request)) ?? {};
+      const estimate = await estimateRows(request);
       return (estimate ?? table) > splitAbove;
     }
     const sharing = groups.some((group) => group.length > 1) || countGroup !== undefined;
     const split = sharing && (await splitsFacets());
     let pageCount: QueryPageCount | undefined;
+    let singlePass: Plan[][] = [];
     if (split) {
       groups = plans.map((plan) => [plan]);
       countGroup = undefined;
+      // `splitAbove: 0` asks for a statement per facet. Above a threshold the engine chose to
+      // split, and two shapes still read the table once for several facets, in parallel.
+      if (splitAbove > 0) [groups, singlePass] = await regroupSplit(plans);
     }
+
+    /**
+     * After a split: root facets with few distinct values share one single-pass statement, and
+     * relation facets weighted by the same key share one GROUPING SETS statement over
+     * `facet_weights` (a few rows per key). Every other facet keeps its own statement.
+     */
+    async function regroupSplit(all: Plan[]): Promise<[Plan[][], Plan[][]]> {
+      const rest: Plan[][] = [];
+      const passes: Plan[][] = [];
+      const root = all.filter(
+        (plan) =>
+          plan.predicate !== undefined &&
+          plan.variant === undefined &&
+          plan.entry.source === "root" &&
+          !plan.entry.virtual &&
+          is(plan.entry.column, PgColumn) &&
+          !isArrayColumn(plan.entry.column) &&
+          plan.joins.length === 0 &&
+          plan.inner.size === 0,
+      );
+      const claimed = new Set<Plan>();
+      for (const plan of root) {
+        if (claimed.has(plan)) continue;
+        const candidates = root.filter(
+          (other) => !claimed.has(other) && (other === plan || samePredicate(plan, other)),
+        );
+        if (candidates.length < 2) continue;
+        const columns = [...new Set(candidates.map(({ entry }) => entry.column as PgColumn))];
+        let groupsBound = 1;
+        for (const column of columns) {
+          const stats = (
+            await estimatePostgresColumnStats(
+              database,
+              rootTable,
+              { observer, request },
+              catalogKey,
+            )
+          ).get(column.name);
+          // A negative n_distinct grows with the table: not a short list of values.
+          if (!stats || stats.distinct <= 0) {
+            groupsBound = Infinity;
+            break;
+          }
+          groupsBound *= Math.ceil(stats.distinct) + (stats.nullFraction > 0 ? 1 : 0);
+        }
+        if (groupsBound > maxSinglePassGroups) continue;
+        for (const candidate of candidates) claimed.add(candidate);
+        passes.push(candidates);
+      }
+      const weighted: Plan[][] = [];
+      for (const plan of all) {
+        if (claimed.has(plan)) continue;
+        const head = plan.entry.relationPath[0];
+        const source = head && plan.predicate ? await facetSource(plan) : undefined;
+        if (!source?.weighted) {
+          rest.push([plan]);
+          continue;
+        }
+        const group = weighted.find((candidate) => {
+          const first = candidate[0]!;
+          return (
+            candidate.length < 30 &&
+            first.entry.relationPath[0]!.path === head!.path &&
+            samePredicate(first, plan) &&
+            first.joins.length === plan.joins.length &&
+            first.joins.every((step) => plan.joins.some((other) => step.path === other.path)) &&
+            first.inner.size === plan.inner.size &&
+            [...first.inner].every((path) => plan.inner.has(path)) &&
+            candidate.every(({ entry }) => entry.column !== plan.entry.column)
+          );
+        });
+        if (group) group.push(plan);
+        else weighted.push([plan]);
+      }
+      return [[...rest, ...weighted], passes];
+    }
+
     /** `missing`: one count of the facet's own scope with the field empty, as `isEmpty` reads it. */
-    async function resolveMissing(plan: (typeof plans)[number], db: QueryEngineDb) {
+    async function resolveMissing(plan: Plan, db: QueryEngineDb) {
       const { entry } = plan;
       if (
         entry.source === "root" &&
@@ -1981,6 +2620,7 @@ export function createQueryResourceUtils<
           { type: "condition", key: plan.facet.key, operator: "isEmpty", value: null },
         ],
       };
+      if (plan.variant === "indexed") indexedSearchRequests.add(empty);
       const [row] = await observer.run(
         "facets",
         request,
@@ -1993,13 +2633,13 @@ export function createQueryResourceUtils<
               dry: [{ count: 0 }],
               facets: [String(plan.facet.key)],
               note: `rows where ${String(plan.facet.key)} is empty`,
+              ...(plan.variant === undefined ? {} : { search: plan.variant }),
             }
           : undefined,
       );
       return Number(row?.count ?? 0);
     }
 
-    const missing = new Map<number, number>();
     const tasks: Array<() => Promise<void>> = [
       // Without a grouping statement to carry it, the exact count is a statement of its own.
       ...(split && includeCount
@@ -2016,13 +2656,19 @@ export function createQueryResourceUtils<
             ? resolveSingle(group[0]!, database)
             : resolveGroupingSets(group, database));
       }),
+      ...singlePass.map((group) => async () => {
+        await resolveSinglePass(group, database);
+      }),
       ...plans
         .filter((plan) => plan.facet.missing)
         .map((plan) => async () => {
           missing.set(plan.index, await resolveMissing(plan, database));
         }),
     ];
-    if (split) {
+    if (observer.dry) {
+      // A dry run captures the statements in the order the tasks list them.
+      for (const task of tasks) await task();
+    } else if (split) {
       // A transaction of the caller has one connection: its statements follow each other.
       await Promise.all(tasks.map((task) => slots.run(task)));
     } else {

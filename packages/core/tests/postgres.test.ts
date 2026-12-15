@@ -357,8 +357,19 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
         ).toBe(true);
         await tx.execute(sql`update ${items} set "categoryId"=id`);
         await tx.execute(sql`analyze ${items}`);
+        // Column statistics are cached per database for five minutes: an engine on another
+        // database object reads the new ones.
+        const reread = createQueryEngine({
+          db: drizzle({ client, relations }),
+          schema,
+          relations,
+        }).defineResource("items", {
+          query: { pagination: { maxCount: "exact" } },
+          relations: { category: true },
+          summary: (t) => ({ rows: sql<number>`count(${t.id})`.mapWith(Number) }),
+        });
         const uniqueStart = statements.length;
-        await report.query({ db: tx, request: grouped, summary: true });
+        await reread.query({ db: tx, request: grouped, summary: true });
         expect(statements.slice(uniqueStart).some((q) => q.includes("facet_weights"))).toBe(false);
         tx.rollback();
       }),

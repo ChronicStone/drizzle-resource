@@ -187,7 +187,7 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
     expect(formatExplain(report)).toContain("fix: set query.facets.splitAbove");
   });
 
-  it("runs the facets of a big table as separate statements, with nothing to warn about", async () => {
+  it("runs the facets of a big table without GROUPING SETS, with nothing to warn about", async () => {
     const report = await ordersResource.explain({
       request: pageRequest({
         pagination: { ...noCount, count: "exact" },
@@ -196,11 +196,15 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
       analyze: true,
     });
     const facets = report.stages.filter((stage) => stage.stage === "facets");
-    expect(facets.map((stage) => stage.label)).toEqual(["status", "region", "customer.country"]);
+    // The two low-cardinality root facets share one parallel scan; the relation has its own.
+    expect(facets.map((stage) => stage.label)).toEqual([
+      "customer.country",
+      "status, region; one scan groups the rows by every facet's column, then each facet sums those groups",
+    ]);
     expect(facets.flatMap((stage) => stage.warnings.map((warning) => warning.code))).toEqual([]);
     expect(report.stages.filter((stage) => stage.stage === "count")).toHaveLength(1);
-    // The row estimate the decision read is reported with the other planning statements.
-    expect(report.planning.some((entry) => entry.sql.includes("reltuples"))).toBe(true);
+    // An unfiltered request is split on the table's cached row estimate alone: no EXPLAIN.
+    expect(report.planning.every((entry) => !entry.sql.startsWith("explain"))).toBe(true);
   });
 
   it("explains a summary and a facet with its empty-count statement", async () => {
@@ -314,7 +318,8 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
       request: pageRequest({ facets: [{ key: "status" }, { key: "region" }] }),
       analyze: true,
     });
-    expect(report.stages.map((stage) => stage.stage)).toEqual(["count", "facets", "facets", "ids"]);
+    // status and region share one single-pass statement
+    expect(report.stages.map((stage) => stage.stage)).toEqual(["count", "facets", "ids"]);
     const count = report.stages.find((stage) => stage.stage === "count")!;
     expect(count.warnings.map((warning) => warning.code)).toEqual(["full-count"]);
     expect(count.warnings[0]!.message).toMatch(/rows to return one number$/);
@@ -391,7 +396,7 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
       }
     }
 
-    it("runs facets once, on the ordinary plan, after the probe", async () => {
+    it("runs facets once, on the plan the probe selects, after the probe", async () => {
       const request = searchRequest("capped", "ref-29999", { facets: [{ key: "status" }] });
       const ran = await ranBy(request);
       fixture.statements.length = 0;
@@ -399,8 +404,9 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
       expect(report.stages.map((stage) => `${stage.stage}: ${stage.sql}`)).toEqual(ran);
       const facets = report.stages.filter((stage) => stage.stage === "facets");
       expect(facets).toHaveLength(1);
-      expect(facets[0]!.search).toBeUndefined();
-      expect(facets[0]!.sql.includes(" union ")).toBe(false);
+      // the probe finds a few matches: the facet reads them through the trigram indexes
+      expect(facets[0]!.search).toBe("indexed");
+      expect(facets[0]!.sql.includes(" union ")).toBe(true);
       // Every stage is one EXPLAIN ANALYZE: no statement runs twice for the report.
       const analyzed = fixture.statements.filter((statement) =>
         statement.startsWith("explain (analyze"),

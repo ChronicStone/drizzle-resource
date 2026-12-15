@@ -42,8 +42,15 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
 
   it("reports an exact count, the ids and the rows of an offset page", async () => {
     const result = await ordersResource.query({ request: pageRequest() });
-    expect(stages()).toEqual(["count", "ids", "rows"]);
-    expect(events.map((event) => event.rows)).toEqual([1, 25, 25]);
+    // The count and the page run at the same time: they report in the order they finish.
+    expect(stages().slice(0, 2).toSorted()).toEqual(["count", "ids"]);
+    expect(stages()[2]).toBe("rows");
+    expect(Object.fromEntries(events.map((event) => [event.stage, event.rows]))).toEqual({
+      count: 1,
+      // the page reads one row more: it runs before the count tells whether a next page exists
+      ids: 26,
+      rows: 25,
+    });
     expect(result.rows).toHaveLength(25);
     for (const event of events) {
       expect(event.resource).toBe("orders");
@@ -52,7 +59,7 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
       expect(event.ms).toBeGreaterThanOrEqual(0);
       expect(event.error).toBeUndefined();
     }
-    expect(events[0]!.sql).toContain("count(*)");
+    expect(events.find((event) => event.stage === "count")!.sql).toContain("count(*)");
   });
 
   it("reports a capped count as a bounded statement", async () => {
@@ -61,9 +68,10 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
         pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "capped" },
       }),
     });
-    expect(stages()).toEqual(["count", "ids", "rows"]);
-    expect(events[0]!.sql).toMatch(/limit \$\d+\) "capped_matching_ids"/);
-    expect(events[0]!.shape).toContain("count capped");
+    expect(stages().slice(0, 2).toSorted()).toEqual(["count", "ids"]);
+    const count = events.find((event) => event.stage === "count")!;
+    expect(count.sql).toMatch(/limit \$\d+\) "capped_matching_ids"/);
+    expect(count.shape).toContain("count capped");
   });
 
   it("reports the planner estimate of an estimated count as a plan", async () => {
@@ -72,8 +80,10 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
         pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "estimated" },
       }),
     });
-    expect(stages()).toEqual(["plan", "ids", "rows"]);
-    expect(events[0]!.sql).toMatch(/^explain \(format json\) select/);
+    expect(stages().slice(0, 2).toSorted()).toEqual(["ids", "plan"]);
+    expect(events.find((event) => event.stage === "plan")!.sql).toMatch(
+      /^explain \(format json\) select/,
+    );
   });
 
   it("reports a cursor page without a count", async () => {
@@ -96,13 +106,20 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
     const facets = events.filter((event) => event.stage === "facets");
     expect(facets).toHaveLength(2);
     expect(facets.some((event) => event.sql.includes("grouping sets"))).toBe(true);
-    expect(stages().filter((stage) => stage !== "facets")).toEqual(["ids", "rows"]);
+    // Besides the facets: the page, and the cached catalog reads that weigh the relation facet.
+    expect(stages().filter((stage) => stage !== "facets" && stage !== "plan")).toEqual([
+      "ids",
+      "rows",
+    ]);
+    for (const planning of events.filter((event) => event.stage === "plan")) {
+      expect(planning.sql).toMatch(/reltuples|pg_stats/);
+    }
     expect(facets[0]!.shape).toContain(
       "facets customer.country:exclude-self,region:exclude-self,status:exclude-self",
     );
   });
 
-  it("reports the row estimate that decides how facets run, and a statement per facet", async () => {
+  it("reports the estimates that decide how facets run, and splits them without GROUPING SETS", async () => {
     const split = fixture.engine.defineResource("orders", {
       relations: { customer: true },
       query: {
@@ -117,11 +134,16 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
       }),
     });
     const facets = events.filter((event) => event.stage === "facets");
-    expect(facets).toHaveLength(3);
+    // status and region in one single-pass statement, customer.country in its own
+    expect(facets).toHaveLength(2);
     expect(facets.some((event) => event.sql.includes("grouping sets"))).toBe(false);
+    expect(facets.filter((event) => event.sql.includes('"facet_base"'))).toHaveLength(1);
+    // Only catalog reads decide (cached per database, so an earlier request may have made them).
     const planning = events.filter((event) => event.stage === "plan");
-    expect(planning).toHaveLength(1);
-    expect(planning[0]!.sql).toContain("reltuples");
+    expect(planning.filter((event) => event.sql.includes("reltuples")).length).toBeLessThanOrEqual(
+      1,
+    );
+    expect(planning.every((event) => /reltuples|pg_stats/.test(event.sql))).toBe(true);
     expect(stages().filter((stage) => stage === "count")).toHaveLength(1);
   });
 
