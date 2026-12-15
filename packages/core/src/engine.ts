@@ -30,6 +30,7 @@ import {
   buildFieldRegistry,
   createQueryResourceUtils,
   isScopeFilterNode,
+  markExactCondition,
   mergeScopeFilters,
 } from "./sql.js";
 import { assertRunnable, connectEngine, defaultDatabase } from "./connection.js";
@@ -827,7 +828,10 @@ export function createQueryEngine<
             request: {
               pagination,
               sorting: [{ key: "id", dir: "asc" }],
-              filters: [{ type: "condition", key: "id", operator: "is", value: id }],
+              // An ID is compared as stored: a text primary key keeps its index.
+              filters: [
+                markExactCondition({ type: "condition", key: "id", operator: "is", value: id }),
+              ],
               search: { value: "", fields: [] },
             },
             context,

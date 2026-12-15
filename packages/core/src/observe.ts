@@ -296,7 +296,15 @@ export function createStatementObserver(
     },
     raw(stage, request, statement, execution, statementOptions) {
       if (capture && !alwaysRun.has(stage)) {
-        capture.push({ stage, statement, note: statementOptions?.note });
+        capture.push({
+          stage,
+          statement,
+          facets: statementOptions?.facets,
+          groupingSets: statementOptions?.groupingSets,
+          note: statementOptions?.note,
+          carriesCount: statementOptions?.carriesCount,
+          search: statementOptions?.search,
+        });
         return Promise.resolve(statementOptions?.dry as never);
       }
       if (!active) return execution;

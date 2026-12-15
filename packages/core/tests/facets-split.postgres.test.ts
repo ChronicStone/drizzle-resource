@@ -309,7 +309,7 @@ describe.skipIf(!connectionString)("facets split into statements", () => {
     });
   });
 
-  it("reads the row estimate once per database object, and once inside a transaction", async () => {
+  it("reads the row estimate once per database object, and reuses the engine's inside its transaction", async () => {
     // A tenant's database object can see other tables than the engine's: nothing is shared.
     const other = drizzle({
       client,
@@ -321,13 +321,14 @@ describe.skipIf(!connectionString)("facets split into statements", () => {
       await auto.queryFacets({ db: other as never, request: request(), facets });
     }
     expect(probes(start)).toBe(1);
+    // A transaction of the engine's database reads the catalog through that database's cache.
     const before = statements.length;
     await db.transaction(async (tx) => {
       for (let round = 0; round < 2; round++) {
         await auto.queryFacets({ db: tx as never, request: request(), facets });
       }
     });
-    expect(probes(before)).toBe(1);
+    expect(probes(before)).toBe(0);
   });
 
   it("counts rows without a relation in a facet that shares a statement with a relation facet", async () => {

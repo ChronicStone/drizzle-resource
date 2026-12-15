@@ -81,16 +81,22 @@ export async function listPostgresSearchColumns(
   return new Set(rows.map((row) => row.column));
 }
 
+/**
+ * The trigram-indexed columns of a table, read once per cache key and table. `cacheKey` defaults to
+ * the database: a caller's transaction passes the engine's database, so each transaction does not
+ * read the catalog again.
+ */
 export async function probePostgresSearch(
   database: QueryEngineDb,
   table: PgTable,
   observing?: PlanningObserver,
+  cacheKey: object = database,
 ) {
   if (!isPostgresDatabase(database)) return new Set<string>();
-  let tables = searchIndexes.get(database);
+  let tables = searchIndexes.get(cacheKey);
   if (!tables) {
     tables = new WeakMap();
-    searchIndexes.set(database, tables);
+    searchIndexes.set(cacheKey, tables);
   }
   const cached = tables.get(table);
   if (cached) return cached;
@@ -104,21 +110,22 @@ export async function probePostgresSearch(
 
 /**
  * `pg_class.reltuples` of a table: the row count PostgreSQL last recorded with `ANALYZE` or
- * `VACUUM`. It reads one catalog row and never the table. Cached for five minutes per database object (a
- * transaction passed in by a caller is its own) and table, so a table that grows is noticed once
- * the cache expires. `undefined` when PostgreSQL has no estimate (a table
- * never analyzed, a view) or the catalog cannot be read.
+ * `VACUUM`. It reads one catalog row and never the table. Cached for five minutes per cache key
+ * (the database object by default; the engine passes its own database for a caller's transaction)
+ * and table, so a table that grows is noticed once the cache expires. `undefined` when PostgreSQL
+ * has no estimate (a table never analyzed, a view) or the catalog cannot be read.
  */
 export async function estimatePostgresTableRows(
   database: QueryEngineDb,
   table: PgTable,
   observing?: PlanningObserver,
+  cacheKey: object = database,
 ): Promise<number | undefined> {
   if (!isPostgresDatabase(database)) return undefined;
-  let tables = tableRows.get(database);
+  let tables = tableRows.get(cacheKey);
   if (!tables) {
     tables = new WeakMap();
-    tableRows.set(database, tables);
+    tableRows.set(cacheKey, tables);
   }
   const cached = tables.get(table);
   if (cached && Date.now() - cached.at < tableRowsTtl) return cached.rows;
@@ -138,6 +145,77 @@ export async function estimatePostgresTableRows(
       return undefined;
     });
   tables.set(table, { at: Date.now(), rows: pending });
+  return pending;
+}
+
+/** What `pg_stats` records for one column, from the last `ANALYZE`. */
+export interface PostgresColumnStats {
+  /**
+   * Distinct values: a positive number is a count, a negative one a fraction of the rows (`-1`
+   * means every row differs). `NULL` is not one of them.
+   */
+  distinct: number;
+  /** Fraction of the rows that hold `NULL`. */
+  nullFraction: number;
+}
+
+const columnStats = new WeakMap<
+  object,
+  WeakMap<PgTable, { at: number; stats: Promise<Map<string, PostgresColumnStats>> }>
+>();
+
+/**
+ * `pg_stats.n_distinct` and `null_frac` of every analyzed column of a table, by column name. One
+ * catalog read per cache key and table, reused for five minutes like the row estimate. Empty when
+ * the table was never analyzed or the catalog cannot be read: a statistic only picks between
+ * equivalent plans.
+ */
+export async function estimatePostgresColumnStats(
+  database: QueryEngineDb,
+  table: PgTable,
+  observing?: PlanningObserver,
+  cacheKey: object = database,
+): Promise<Map<string, PostgresColumnStats>> {
+  if (!isPostgresDatabase(database)) return new Map();
+  let tables = columnStats.get(cacheKey);
+  if (!tables) {
+    tables = new WeakMap();
+    columnStats.set(cacheKey, tables);
+  }
+  const cached = tables.get(table);
+  if (cached && Date.now() - cached.at < tableRowsTtl) return cached.stats;
+  const name = dialect.sqlToQuery(sql`${table}`).sql;
+  const catalog = sql`
+    select stats.attname as column, stats.n_distinct::float8 as distinct,
+      stats.null_frac::float8 as nulls
+    from pg_catalog.pg_stats as stats
+    join pg_catalog.pg_class as relation on relation.relname = stats.tablename
+    join pg_catalog.pg_namespace as space
+      on space.oid = relation.relnamespace and space.nspname = stats.schemaname
+    where relation.oid = to_regclass(${name}) and not stats.inherited
+  `;
+  const execution = database.execute<{ column: string; distinct: unknown; nulls: unknown }>(
+    catalog,
+    "objects",
+  );
+  const pending = Promise.resolve(
+    observing ? observing.observer.raw("plan", observing.request, catalog, execution) : execution,
+  )
+    .then((rows) => {
+      const stats = new Map<string, PostgresColumnStats>();
+      for (const row of rows) {
+        const distinct = Number(row.distinct);
+        const nullFraction = Number(row.nulls);
+        if (Number.isFinite(distinct) && distinct !== 0 && Number.isFinite(nullFraction))
+          stats.set(row.column, { distinct, nullFraction });
+      }
+      return stats;
+    })
+    .catch(() => {
+      tables.delete(table);
+      return new Map<string, PostgresColumnStats>();
+    });
+  tables.set(table, { at: Date.now(), stats: pending });
   return pending;
 }
 
