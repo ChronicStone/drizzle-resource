@@ -17,6 +17,7 @@ import type {
   QueryFacetsResponse,
   QueryFacetRequest,
   QueryFilterNode,
+  QueryPageInfo,
   QueryRequest,
   QueryRequestInput,
   QueryRelationsConfig,
@@ -1514,12 +1515,38 @@ export function createQueryEngine<
               },
             );
           }
+          const hydrationRelations = options.strategy?.query
+            ? resolveHydrationRelations("query", undefined)
+            : undefined;
           async function* paginate(): AsyncGenerator<QueryScanIdsBatch> {
             let current = request;
             let totalRows: number | undefined;
             while (true) {
               args.signal?.throwIfAborted();
-              const { ids, pageInfo } = await executeIds(current, args.context, utils);
+              let ids: unknown[];
+              let pageInfo: QueryPageInfo;
+              if (options.strategy?.query) {
+                const response = await options.strategy.query({
+                  request: current,
+                  context: args.context,
+                  resource,
+                  utils,
+                  relations: hydrationRelations,
+                });
+                ids = response.rows.map((row: any) => {
+                  if (!row || typeof row !== "object" || !("id" in row)) {
+                    throw new Error(
+                      `Resource "${String(root)}" strategy.query returned a row without an "id" field for scanIds`,
+                    );
+                  }
+                  return row.id;
+                });
+                pageInfo = response.pageInfo;
+              } else {
+                const page = await executeIds(current, args.context, utils);
+                ids = page.ids;
+                pageInfo = page.pageInfo;
+              }
               args.signal?.throwIfAborted();
               if (pageInfo.rowCount !== null) totalRows = pageInfo.rowCount;
               if (!ids.length) return;

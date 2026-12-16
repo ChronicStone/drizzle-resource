@@ -481,3 +481,52 @@ describe("index check", () => {
     expect(finding?.fix?.sql).toContain("nickname nulls first, id)");
   });
 });
+
+describe("scanIds with strategy.query", () => {
+  it("pages through strategy.query and extracts row ids when strategy.ids is omitted", async () => {
+    const pages = [
+      {
+        rows: [
+          { id: 10, name: "Ada" },
+          { id: 20, name: "Grace" },
+        ],
+        pageInfo: {
+          mode: "offset" as const,
+          pageIndex: 1,
+          pageSize: 2,
+          hasNextPage: true,
+          count: "exact" as const,
+          rowCount: 3,
+        },
+      },
+      {
+        rows: [{ id: 30, name: "Linus" }],
+        pageInfo: {
+          mode: "offset" as const,
+          pageIndex: 2,
+          pageSize: 2,
+          hasNextPage: false,
+          count: "none" as const,
+          rowCount: null,
+        },
+      },
+    ];
+    let calls = 0;
+    const resource = createQueryEngine({ db: fakeDb, schema, relations }).defineResource("people", {
+      strategy: {
+        query: async () => pages[calls++] as any,
+      },
+    });
+    const collected: Array<{ ids: unknown[]; totalRows?: number }> = [];
+    await resource.scanIds({ batchSize: 2, count: "exact" }, async (batches) => {
+      for await (const batch of batches) {
+        collected.push(batch);
+      }
+    });
+    expect(calls).toBe(2);
+    expect(collected).toEqual([
+      { ids: [10, 20], totalRows: 3 },
+      { ids: [30], totalRows: 3 },
+    ]);
+  });
+});
