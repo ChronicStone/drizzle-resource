@@ -1,7 +1,13 @@
 import { getColumns } from "drizzle-orm";
 import { createSelectSchema } from "drizzle-orm/valibot";
 import * as v from "valibot";
-import type { QueryRequest } from "@drizzle-resource/core";
+import type {
+  QueryFacetRequest,
+  QueryFilterNode,
+  QueryPagination,
+  QuerySearchRequest,
+  QuerySortDescriptor,
+} from "@drizzle-resource/core";
 
 export type QueryValibotIntegrationConfig = { readonly package: "valibot" };
 
@@ -338,13 +344,38 @@ function responseRelations(resource: any, load?: string) {
   return defaultProfile ? resource.hydration.profiles[defaultProfile] : resource.relations;
 }
 
-/** Build a strict transport schema from a resource's request contract. */
 /**
- * The request a parsed schema returns: every key filled in from the resource defaults.
+ * The field paths a resource's requests are typed against (`typeof resource.$infer.request`).
+ * `string` for a resource without typed requests: `any`, `AnyResource`, or a plain object.
+ */
+export type QueryRequestSchemaField<TResource> = 0 extends 1 & TResource
+  ? string
+  : TResource extends { $infer: { request: { sorting?: Array<{ key: infer TField }> } } }
+    ? 0 extends 1 & TField
+      ? string
+      : [Extract<TField, string>] extends [never]
+        ? string
+        : Extract<TField, string>
+    : string;
+
+/**
+ * The request a parsed schema returns: every key filled in from the resource defaults, and every
+ * field path typed against the resource, so it passes straight to `resource.query({ request })`.
  * Context is left out; pass it to `resource.query({ context })` on the server.
  */
-export type QueryRequestSchemaOutput = Omit<QueryRequest, "context">;
+export interface QueryRequestSchemaOutput<TField extends string = string> {
+  pagination: QueryPagination;
+  sorting: QuerySortDescriptor<TField>[];
+  filters: QueryFilterNode<TField>[];
+  search: QuerySearchRequest<TField>;
+  facets?: QueryFacetRequest<TField>[];
+}
 
+/** Build a strict transport schema from a resource's request contract. */
+export function requestSchema<TResource>(
+  resource: TResource,
+  override?: QueryRequestSchemaOverride,
+): v.GenericSchema<unknown, QueryRequestSchemaOutput<QueryRequestSchemaField<TResource>>>;
 export function requestSchema(
   resource: any,
   override?: QueryRequestSchemaOverride,
@@ -669,10 +700,12 @@ export function responseSchema(
   const override = hydrationOptions
     ? hydrationOptions.override
     : (options as QueryResponseSchemaOverride | undefined);
-  const view =
-    hydrationOptions?.view === undefined ? undefined : resource.views?.[hydrationOptions.view];
-  if (hydrationOptions?.view !== undefined && !view)
-    throw new Error(`Unknown view "${hydrationOptions.view}"`);
+  // An explicit `view` wins; an explicit `load` opts out of the default view, as in `query()`.
+  const viewName =
+    hydrationOptions?.view ??
+    (hydrationOptions?.load === undefined ? resource.defaultViews?.query : undefined);
+  const view = viewName === undefined ? undefined : resource.views?.[viewName];
+  if (viewName !== undefined && !view) throw new Error(`Unknown view "${viewName}"`);
   const row = responseRowSchema(
     resource,
     String(resource.key),
