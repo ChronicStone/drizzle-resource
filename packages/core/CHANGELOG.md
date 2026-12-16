@@ -1,5 +1,11 @@
 # @drizzle-resource/core
 
+## 2.2.0
+
+### Minor Changes
+
+- [#58](https://github.com/ChronicStone/drizzle-resource/pull/58) [`98f0990`](https://github.com/ChronicStone/drizzle-resource/commit/98f09908dbb3706ad139b7949d4b7388a067b247) Thanks [@ChronicStone](https://github.com/ChronicStone)! - Add `resource.idsQuery({ request, context })`: the statement selecting every id a request matches, to embed in your own SQL instead of loading the ids. It applies the scope, filters and search exactly as `queryIds` does, ignores sorting and pagination, returns each root once, and works in `inArray(table.id, ...)`, `exists(...)`, `db.$with(...).as(...)` and `.as(alias)`. The returned `QueryIdsSubquery` is not a query builder: it has no `where`, joins or limits, at runtime or in its type, so the scope cannot be replaced. A resource with a custom `strategy.query` or `strategy.ids` throws.
+
 ## 2.1.0
 
 ### Minor Changes
