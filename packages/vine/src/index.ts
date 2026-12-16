@@ -62,9 +62,22 @@ type QueryRequestVineSchemaProperties = {
   facets: SchemaTypes;
 };
 
-export type QueryRequestVineSchema<TField extends string = string> = VineObject<
+/**
+ * A request schema: `TField` types the validated output, `TInputField` the payload a client may
+ * send. Widen `TInputField` to `string` for a client whose keys are not typed against the
+ * resource, such as a generic table: the schema still refuses unknown fields at runtime.
+ *
+ * ```ts
+ * const schema: QueryRequestVineSchema<QueryRequestSchemaField<typeof orders>, string> =
+ *   requestSchema(orders);
+ * ```
+ */
+export type QueryRequestVineSchema<
+  TField extends string = string,
+  TInputField extends string = TField,
+> = VineObject<
   QueryRequestVineSchemaProperties,
-  QueryRequestVineInput<TField>,
+  QueryRequestVineInput<TInputField>,
   QueryRequestVineOutput<TField>,
   QueryRequestVineOutput<TField>
 >;

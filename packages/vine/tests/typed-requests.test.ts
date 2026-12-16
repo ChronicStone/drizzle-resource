@@ -11,6 +11,7 @@ import type {
   QueryRequestSchemaField,
   QueryRequestVineInput,
   QueryRequestVineOutput,
+  QueryRequestVineSchema,
   QueryRequestVineSchemaOutput,
 } from "../index.js";
 
@@ -84,6 +85,14 @@ describe("requestSchema typed against the resource fields", () => {
       QueryRequestVineInput<OrderField>
     >();
     expectTypeOf<{ search: string }>().toExtend<QueryRequestVineInput<OrderField>>();
+    // A generic client sends string keys: the input widens, the output stays typed.
+    const loose: QueryRequestVineSchema<OrderField, string> = requestSchema(resource);
+    expectTypeOf<QueryRequestVineSchemaOutput<typeof loose>>().toEqualTypeOf<
+      QueryRequestVineOutput<OrderField>
+    >();
+    expectTypeOf<{ sorting: [{ key: string; dir: "asc" }] }>().toExtend<
+      QueryRequestVineInput<string>
+    >();
     expectTypeOf<{ search: { value: string } }>().toExtend<QueryRequestVineInput<OrderField>>();
 
     // Type-level only: every request-taking method accepts the validated request without a cast.
