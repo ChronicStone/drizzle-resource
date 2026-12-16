@@ -297,7 +297,8 @@ export interface QueryIdsSubquery<
   TSelection extends ColumnsSelection = { id: unknown },
   TId = unknown,
 > extends SQLWrapper {
-  readonly _: { selectedFields: TSelection; result: Array<{ id: TId }>; config?: unknown };
+  /** Type information only: `result` exists in the type, never at runtime. */
+  readonly _: { readonly selectedFields: TSelection; readonly result: Array<{ id: TId }> };
   getSQL(): SQL;
   /** The selected `{ id }` field, as `db.$with(...).as(...)` reads it. */
   getSelectedFields(): TSelection;

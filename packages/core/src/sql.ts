@@ -1208,15 +1208,16 @@ export function createQueryResourceUtils<
     const query = joinRelationSteps(select.from(rootTable), config.schema, plan.joins).where(
       plan.where,
     );
-    // Only what embedding needs: the builder's `where`, joins and limits would let a caller
-    // replace the scope, so they stay out of reach.
+    // Only what embedding needs: the builder's `where`, joins, limits and live config would let
+    // a caller replace the scope, so they stay out of reach. Fields are handed out as copies.
+    const selectedFields = () => Object.freeze({ ...query.getSelectedFields() });
     return Object.freeze({
-      _: query._,
+      _: Object.freeze({ selectedFields: selectedFields() }),
       getSQL: () => query.getSQL(),
-      getSelectedFields: () => query.getSelectedFields(),
+      getSelectedFields: selectedFields,
       toSQL: () => query.toSQL(),
       as: (alias: string) => query.as(alias),
-    });
+    }) as unknown as QueryIdsSubquery; // `_.result` is type information only
   }
 
   let lookupKeys: Set<string> | undefined;

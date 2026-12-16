@@ -272,6 +272,42 @@ describe.skipIf(!connectionString)("resource.idsQuery", () => {
     expect(Object.isFrozen(ids)).toBe(true);
   });
 
+  it("keeps the scope when a caller tampers with what the statement exposes", async () => {
+    const ids = resource.idsQuery({ request: request() });
+    const exposed = ids as unknown as {
+      _: Record<string, unknown>;
+      getSelectedFields(): Record<string, unknown>;
+    };
+    expect(Object.keys(exposed._)).toEqual(["selectedFields"]);
+    expect(() => {
+      "use strict";
+      exposed._.config = { where: undefined };
+    }).toThrow(TypeError);
+    expect(() => {
+      exposed.getSelectedFields().id = items.tenant;
+    }).toThrow(TypeError);
+    expect(ids.toSQL().params).toContain("a");
+    const rows = await db.select({ id: items.id }).from(items).where(inArray(items.id, ids));
+    expect(rows.map((row) => row.id).sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("works as a bare exists and as a named subquery", async () => {
+    const selection = request({
+      filters: [{ type: "condition", key: "active", operator: "is", value: true }],
+    });
+    const [{ found }] = await db
+      .select({ found: sql<boolean>`${exists(resource.idsQuery({ request: selection }))}` })
+      .from(sql`(select 1) as one`);
+    expect(found).toBe(true);
+    const named = resource.idsQuery({ request: selection }).as("named");
+    const rows = await db
+      .select({ name: items.name })
+      .from(items)
+      .innerJoin(named, eq(named.id, items.id))
+      .orderBy(items.id);
+    expect(rows.map((row) => row.name)).toEqual(["One", "Two", "Five"]);
+  });
+
   it("validates the request as queryIds does", () => {
     expect(() =>
       resource.idsQuery({
