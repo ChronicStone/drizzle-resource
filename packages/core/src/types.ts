@@ -11,7 +11,7 @@ export type GenericObject = Record<string, unknown>;
 /**
  * Free-text search input accepted by a {@link QueryRequest}.
  */
-export interface QuerySearchRequest {
+export interface QuerySearchRequest<TField extends string = string> {
   /**
    * Raw user-entered search text.
    *
@@ -21,10 +21,22 @@ export interface QuerySearchRequest {
   /**
    * Field paths to search against.
    *
-   * When omitted at runtime, the resource-level `query.search.defaults` list is applied.
+   * When empty at runtime, the resource-level `query.search.defaults` list is applied.
    */
-  fields: string[];
+  fields: TField[];
 }
+
+/**
+ * Search input accepted before normalization: a bare string searches the resource's default
+ * search fields, as `{ value, fields: [] }` does.
+ */
+export type QuerySearchInput<TField extends string = string> =
+  | string
+  | {
+      value: string;
+      /** Omitted or empty: the resource-level `query.search.defaults` list is applied. */
+      fields?: TField[];
+    };
 
 export interface QuerySortDescriptor<TField extends string = string> {
   /**
@@ -151,19 +163,25 @@ export interface QueryCursorPagination {
 
 export type QueryPagination = QueryOffsetPagination | QueryCursorPagination;
 
-/** Transport input accepted before pagination defaults are normalized. */
+/**
+ * Transport input accepted before pagination defaults are normalized. Every key is optional:
+ * omitted values come from the resource's `query.defaults.pagination`, then the engine's
+ * `defaults.pagination`. Without `mode`, a `cursor` key selects cursor pagination, a `pageIndex`
+ * key offset pagination, and otherwise the default mode applies.
+ */
 export type QueryPaginationInput =
   | {
-      /** Omitted for backwards compatibility with the original offset payload. */
       mode?: "offset";
-      pageIndex: number;
-      pageSize: number;
+      /** One-based page number. */
+      pageIndex?: number;
+      pageSize?: number;
       count?: QueryCountMode;
     }
   | {
-      mode: "cursor";
+      mode?: "cursor";
+      /** Opaque cursor returned by the previous page, or `null` for the first page. */
       cursor?: string | null;
-      pageSize: number;
+      pageSize?: number;
       count?: QueryCountMode;
     };
 
@@ -237,16 +255,36 @@ export interface QueryRequest {
 }
 
 /**
- * Client-safe request payload accepted by resource query methods.
+ * Filters accepted by a {@link QueryRequestInput}: nodes, or a function that builds them with the
+ * typed filter builder, as `query.scope` does.
+ */
+export type QueryFiltersInput<TField extends string = string> =
+  | QueryFilterNode<TField>[]
+  | ((filters: QueryFilterBuilder<TField>) => QueryFilterInput<TField>);
+
+/**
+ * Request payload accepted by resource query methods. Every key is optional: an omitted key falls
+ * back to the resource's defaults (`resource.query({})` reads the first default page).
+ *
+ * `TField` is the resource's public field paths (`typeof resource.$infer.request`), so sorting,
+ * filters, search and facets are checked against them at compile time.
  *
  * Request context belongs to the server-side `resource.query({ context })` call, so validators
  * deliberately omit it from the transport payload.
  */
-export type QueryRequestInput = Omit<QueryRequest, "context" | "pagination"> & {
-  pagination: QueryPaginationInput;
+export interface QueryRequestInput<TField extends string = string> {
+  pagination?: QueryPaginationInput;
+  /** Sort descriptors applied in order. Empty or omitted: the resource's `query.sort.defaults`. */
+  sorting?: QuerySortDescriptor<TField>[];
+  /** Top-level filters combined with an implicit `and`, or a function building them. */
+  filters?: QueryFiltersInput<TField>;
+  /** Free-text search: a string searches the default search fields. */
+  search?: QuerySearchInput<TField>;
+  /** Facets to resolve alongside the page. */
+  facets?: QueryFacetRequest<TField>[];
   /** @deprecated Pass trusted context through `resource.query({ context })` instead. */
   context?: Record<string, unknown>;
-};
+}
 
 /**
  * Result returned from `resource.query(...)`.
@@ -329,7 +367,10 @@ export interface ResourceQueryExecutionOptions {
   maxPageSize?: number;
 }
 
-export type QueryScanRequest = Partial<Pick<QueryRequestInput, "filters" | "sorting" | "search">>;
+export type QueryScanRequest<TField extends string = string> = Pick<
+  QueryRequestInput<TField>,
+  "filters" | "sorting" | "search"
+>;
 
 export interface QueryScanBatch<TRow> {
   rows: TRow[];
@@ -570,11 +611,45 @@ export type QueryResultRowShape<
       QueryRelationsRowShape<TDb, TSchema, TRelations, TRoot, TWith>
   : QueryRowShape<TDb, TSchema, TRoot>;
 
+/** Which columns a field path may end on: every column, or only text ones. */
+type ColumnKind = "all" | "text";
+
+type TextDataType = "string" | "string enum" | "custom";
+
+/**
+ * Whether a column (or virtual field) holds text. Drizzle types `pgEnum()` columns like
+ * `text({ enum })` ones, so both pass; `checkIndexes()` warns about the enum at runtime.
+ * A column without a typed `dataType` (a hand-written mock) passes.
+ */
+type IsTextColumn<TColumn> = TColumn extends {
+  readonly resolve: (...args: any[]) => unknown;
+  readonly kind: infer TKind;
+}
+  ? "text" extends TKind
+    ? true
+    : false
+  : TColumn extends { _: { dataType: infer TDataType } }
+    ? [Extract<TDataType, TextDataType>] extends [never]
+      ? string extends TDataType
+        ? true
+        : false
+      : true
+    : true;
+
 type RootColumnKey<
   TSchema extends QueryEngineSchema,
   TRoot extends keyof TSchema,
+  TKind extends ColumnKind = "all",
 > = TSchema[TRoot] extends QueryEngineTable
-  ? Extract<keyof TSchema[TRoot]["_"]["columns"], string>
+  ? TKind extends "text"
+    ? {
+        [TKey in Extract<keyof TSchema[TRoot]["_"]["columns"], string>]: IsTextColumn<
+          TSchema[TRoot]["_"]["columns"][TKey]
+        > extends true
+          ? TKey
+          : never;
+      }[Extract<keyof TSchema[TRoot]["_"]["columns"], string>]
+    : Extract<keyof TSchema[TRoot]["_"]["columns"], string>
   : never;
 
 type RootRelations<
@@ -707,9 +782,10 @@ type RelationFieldPath<
   TRoot extends keyof TSchema & keyof TRelations,
   TRelationConfig,
   TDepth extends QueryTypeDepth,
+  TKind extends ColumnKind,
 > =
-  | RootColumnKey<TSchema, TRoot>
-  | RelationPaths<TSchema, TRelations, TRoot, ExtractNestedWith<TRelationConfig>, TDepth>;
+  | RootColumnKey<TSchema, TRoot, TKind>
+  | RelationPaths<TSchema, TRelations, TRoot, ExtractNestedWith<TRelationConfig>, TDepth, TKind>;
 
 type RelationPaths<
   TSchema extends QueryEngineSchema,
@@ -717,6 +793,7 @@ type RelationPaths<
   TRoot extends keyof TSchema & keyof TRelations,
   TWith,
   TDepth extends QueryTypeDepth,
+  TKind extends ColumnKind = "all",
 > = [TDepth] extends [0]
   ? never
   : [TWith] extends [never]
@@ -737,7 +814,8 @@ type RelationPaths<
                     keyof TSchema & keyof TRelations
                   >,
                   TWith[TRelation],
-                  DecrementDepth<TDepth>
+                  DecrementDepth<TDepth>,
+                  TKind
                 >
               >
             : never;
@@ -753,6 +831,17 @@ export type QueryFieldPath<
 > =
   | RootColumnKey<TSchema, TRoot>
   | RelationPaths<TSchema, TRelations, TRoot, NonNullable<TWith>, TDepth>;
+
+/** The {@link QueryFieldPath}s that end on a text column or a `virtual.text` field. */
+export type QueryTextFieldPath<
+  TSchema extends QueryEngineSchema,
+  TRelations extends QueryEngineRelations,
+  TRoot extends keyof TSchema & keyof TRelations,
+  TWith,
+  TDepth extends QueryTypeDepth = 4,
+> =
+  | RootColumnKey<TSchema, TRoot, "text">
+  | RelationPaths<TSchema, TRelations, TRoot, NonNullable<TWith>, TDepth, "text">;
 
 export interface FieldRegistryRelationStep {
   path: string;
@@ -990,9 +1079,24 @@ export interface ResourceQuerySortConfig<TField extends string> {
    * ```
    */
   defaults?: readonly QuerySortDescriptor<TField>[];
+  /**
+   * Where rows with a null value go, whatever the direction. PostgreSQL's own default puts nulls
+   * last ascending and first descending. A string applies to every field, a map to the fields it
+   * names; the engine's `defaults.sort.nulls` applies to the others.
+   *
+   * Example: `nulls: "last"` keeps rows without a `completedAt` at the end of both directions.
+   * A column declared `notNull` keeps a plain `order by`, so its indexes keep serving it.
+   */
+  nulls?: QuerySortNulls | Partial<Record<TField, QuerySortNulls>>;
 }
 
-export interface ResourceQueryFiltersConfig<TField extends string> {
+/** Where null values sort. */
+export type QuerySortNulls = "first" | "last";
+
+export interface ResourceQueryFiltersConfig<
+  TField extends string,
+  TTextField extends string = TField,
+> {
   /**
    * Fields removed from the public registry entirely.
    *
@@ -1006,9 +1110,11 @@ export interface ResourceQueryFiltersConfig<TField extends string> {
   /**
    * Text fields whose equality filters preserve the database value's casing.
    *
-   * `contains` and free-text search keep their case-insensitive behavior.
+   * `contains` and free-text search keep their case-insensitive behavior. Only text columns
+   * (`text`, `varchar`, `char`) and `virtual.text` fields are accepted: other columns compare
+   * exactly already.
    */
-  caseSensitive?: readonly TField[];
+  caseSensitive?: readonly TTextField[];
 }
 
 export interface ResourceQueryFacetsConfig<TField extends string> {
@@ -1101,6 +1207,63 @@ export interface ResourceQueryValidationConfig {
   maxFacetCount?: number;
   maxFacetLimit?: number;
 }
+
+/**
+ * Defaults shared by every resource of an engine: `createQueryEngine({ defaults })`. A resource's
+ * own `query` settings win, section by section.
+ */
+export interface QueryEngineDefaultsConfig {
+  /** Pagination limits (`modes`, `countCap`, `maxCount`) and fallbacks (`mode`, `pageSize`...). */
+  pagination?: ResourceQueryPaginationConfig & ResourceQueryPaginationDefaultsConfig;
+  validation?: ResourceQueryValidationConfig;
+  facets?: Pick<ResourceQueryFacetsConfig<never>, "whenCapped" | "splitAbove">;
+  sort?: { nulls?: QuerySortNulls };
+}
+
+/**
+ * Narrows what a request may filter, sort, search and facet on. Never widens the resource's own
+ * `query` settings: every rule only removes fields.
+ */
+export interface ResourceFieldAccessRules<TField extends string = string> {
+  /** Fields that cannot be filtered, sorted, searched or faceted. */
+  hidden?: readonly TField[];
+  filters?: { disabled?: readonly TField[] };
+  sort?: { disabled?: readonly TField[] };
+  /** Only these fields may be searched (intersected with `query.search.allowed`). */
+  search?: { allowed?: readonly TField[] };
+  /** Only these fields may be faceted (intersected with `query.facets.allowed`). */
+  facets?: { allowed?: readonly TField[] };
+}
+
+/**
+ * What a view lets a request query, on top of what it selects.
+ *
+ * - `"selected"`: only the fields the view selects (`rel: true` stands for the related table's
+ *   visible columns).
+ * - `{ from: "selected", include, exclude }`: the selected fields, plus `include`, minus `exclude`.
+ * - A {@link ResourceFieldAccessRules} object: those rules.
+ */
+export type ResourceViewQueryable<TField extends string = string> =
+  | "selected"
+  | {
+      from: "selected";
+      include?: readonly TField[];
+      exclude?: readonly TField[];
+    }
+  | ResourceFieldAccessRules<TField>;
+
+/**
+ * `query.access(context)`: the fields this caller may query. `{ view }` applies that view's
+ * `queryable` (its selected fields when it has none); `null` or `undefined` leaves the resource's
+ * own rules.
+ */
+export type ResourceQueryAccess<
+  TField extends string,
+  TContext extends GenericObject,
+  TViewName extends string = string,
+> = (
+  context: TContext,
+) => { view: TViewName } | ResourceFieldAccessRules<TField> | null | undefined;
 
 /** A validator-local restriction merged with a resource contract. */
 export interface QueryRequestSchemaOverride<TField extends string = string> {
@@ -1285,7 +1448,10 @@ export interface ResourceQueryConfig<
   /**
    * Filter visibility and availability configuration.
    */
-  filters?: ResourceQueryFiltersConfig<QueryFieldPath<TSchema, TRelations, TRoot, TWith>>;
+  filters?: ResourceQueryFiltersConfig<
+    QueryFieldPath<TSchema, TRelations, TRoot, TWith>,
+    QueryTextFieldPath<TSchema, TRelations, TRoot, TWith>
+  >;
   /**
    * Facet configuration.
    */
@@ -1298,6 +1464,13 @@ export interface ResourceQueryConfig<
   defaults?: ResourceQueryDefaultsConfig;
   /** Defensive limits for request complexity and result size. */
   validation?: ResourceQueryValidationConfig;
+  /**
+   * The fields this caller may filter, sort, search and facet on, decided per request from the
+   * context. Never widens the settings above; `scope` always runs, whatever it returns.
+   *
+   * Example: `access: (ctx) => (ctx.role === "admin" ? undefined : { view: "clientList" })`.
+   */
+  access?: ResourceQueryAccess<QueryFieldPath<TSchema, TRelations, TRoot, TWith>, TContext>;
 }
 
 export interface ResourceRuntimeQueryConfig<TField extends string> {
@@ -1307,6 +1480,11 @@ export interface ResourceRuntimeQueryConfig<TField extends string> {
   };
   sort: {
     disabled: Set<TField>;
+    /** Resolved `sort.nulls`: `fields` wins over `default`; neither means PostgreSQL's default. */
+    nulls: {
+      default?: QuerySortNulls;
+      fields: Partial<Record<TField, QuerySortNulls>>;
+    };
   };
   filters: {
     hidden: Set<TField>;
@@ -1347,6 +1525,24 @@ export type ResourceRowForLoad<
     ? QueryResultRowShape<TDb, TSchema, TRelations, TRoot, Extract<TLoad, object | undefined>>
     : TRow;
 
+/**
+ * The field paths a resource's requests are typed against. `any` for a resource typed with an
+ * `any` schema (`QueryResource<any, any, ...>`), so code accepting any resource keeps accepting
+ * every one: request types are checked in both directions and would otherwise never match.
+ */
+type ResourceRequestField<
+  TSchema extends QueryEngineSchema,
+  TRelations extends QueryEngineRelations,
+  TRoot extends keyof TSchema & keyof TRelations,
+  TWith,
+> = 0 extends 1 & TSchema ? any : QueryFieldPath<TSchema, TRelations, TRoot, TWith>;
+
+/** A batch of `resource.scanIds(...)`: matching IDs in sort order, without hydration. */
+export interface QueryScanIdsBatch<TId = unknown> {
+  ids: TId[];
+  totalRows?: number;
+}
+
 export interface QueryResource<
   TDb extends QueryEngineDb = QueryEngineDb,
   TSchema extends QueryEngineSchema = QueryEngineSchema,
@@ -1357,6 +1553,8 @@ export interface QueryResource<
   TRow extends GenericObject = QueryResultRowShape<TDb, TSchema, TRelations, TRoot, TWith>,
   THydration extends ResourceHydrationConfig<TWith, ResourceHydrationProfiles<TWith>> | undefined =
     undefined,
+  /** Public field paths a request may name. Model-aware resources pass their own (virtuals in, private columns out). */
+  TField extends string = ResourceRequestField<TSchema, TRelations, TRoot, TWith>,
 > {
   /** Type-only row inference for operation defaults and named hydration profiles. */
   readonly $infer: {
@@ -1389,6 +1587,8 @@ export interface QueryResource<
         HydrationProfiles<THydration>[TProfile]
       >;
     };
+    /** The request this resource accepts, typed against its public field paths. */
+    request: QueryRequestInput<TField>;
   };
   /**
    * Root table key registered for this resource.
@@ -1402,6 +1602,8 @@ export interface QueryResource<
   relations?: TWith;
   /** Named relation-hydration profiles and operation defaults. */
   hydration?: THydration;
+  /** The views `query` and `findById` use when a call names neither a `view` nor a `load`. */
+  defaultViews?: { query?: string; findById?: string };
   /**
    * Resolved field registry for root and relation paths.
    */
@@ -1414,13 +1616,13 @@ export interface QueryResource<
   /**
    * Runtime-normalized query configuration.
    */
-  queryConfig: ResourceRuntimeQueryConfig<QueryFieldPath<TSchema, TRelations, TRoot, TWith>>;
+  queryConfig: ResourceRuntimeQueryConfig<TField>;
   /** Resolve a page of rows with pagination metadata and optional facets. */
   query: <
     const TLoad extends ResourceLoad<TWith, THydration> | undefined = undefined,
     TContextOverride extends TContext = TContext,
   >(args: {
-    request: QueryRequestInput;
+    request?: QueryRequestInput<TField>;
     context?: TContextOverride;
     db?: QueryEngineDb;
     execution?: ResourceQueryExecutionOptions;
@@ -1444,7 +1646,7 @@ export interface QueryResource<
    * PostgreSQL only.
    */
   explain: <TContextOverride extends TContext = TContext>(args: {
-    request: QueryRequestInput;
+    request?: QueryRequestInput<TField>;
     context?: TContextOverride;
     db?: QueryEngineDb;
     execution?: ResourceQueryExecutionOptions;
@@ -1459,7 +1661,7 @@ export interface QueryResource<
     TContextOverride extends TContext = TContext,
   >(
     args: {
-      request?: QueryScanRequest;
+      request?: QueryScanRequest<TField>;
       context?: TContextOverride;
       db?: QueryEngineDb;
       batchSize?: number;
@@ -1484,6 +1686,25 @@ export interface QueryResource<
       >,
     ) => Promise<TResult>,
   ) => Promise<TResult>;
+  /**
+   * Stream every matching ID in sort order, in batches, without hydrating rows: `scan` for
+   * callers that only need IDs (exports, background jobs). On PostgreSQL without a custom
+   * `strategy.query` or `strategy.ids` it reads one server-side cursor; otherwise it pages.
+   */
+  scanIds: <TResult, TContextOverride extends TContext = TContext>(
+    args: {
+      request?: QueryScanRequest<TField>;
+      context?: TContextOverride;
+      db?: QueryEngineDb;
+      batchSize?: number;
+      /** A scan reports an exact total or none; `capped` and `estimated` are rejected. */
+      count?: QueryCountMode;
+      signal?: AbortSignal;
+    },
+    consume: (
+      batches: AsyncIterable<QueryScanIdsBatch<TRow extends { id: infer TId } ? TId : unknown>>,
+    ) => Promise<TResult>,
+  ) => Promise<TResult>;
   /** Resolve one scoped, hydrated row by its root id. */
   findById: <
     const TLoad extends ResourceLoad<TWith, THydration> | undefined = undefined,
@@ -1504,7 +1725,7 @@ export interface QueryResource<
   > | null>;
   /** Resolve ordered IDs with pagination metadata without row hydration. */
   queryIds: <TContextOverride extends TContext = TContext>(args: {
-    request: QueryRequestInput;
+    request?: QueryRequestInput<TField>;
     context?: TContextOverride;
     db?: QueryEngineDb;
     execution?: ResourceQueryExecutionOptions;
@@ -1518,7 +1739,7 @@ export interface QueryResource<
    * `strategy.query` or `strategy.ids` throws: the statement could not match what they return.
    */
   idsQuery: <TContextOverride extends TContext = TContext>(args: {
-    request: QueryRequestInput;
+    request?: QueryRequestInput<TField>;
     context?: TContextOverride;
     db?: QueryEngineDb;
     execution?: ResourceQueryExecutionOptions;
@@ -1533,7 +1754,7 @@ export interface QueryResource<
     const TLoad extends ResourceLoad<TWith, THydration> | undefined = undefined,
     TContextOverride extends TContext = TContext,
   >(args: {
-    request: QueryRequestInput;
+    request?: QueryRequestInput<TField>;
     ids: Array<TRow extends { id: infer TId } ? TId : unknown>;
     context?: TContextOverride;
     db?: QueryEngineDb;
@@ -1556,16 +1777,32 @@ export interface QueryResource<
    * Resolve facets independently of the main query pipeline.
    */
   queryFacets: <
-    TFacetKey extends string = string,
+    const TFacetKey extends TField = TField,
     TContextOverride extends TContext = TContext,
   >(args: {
-    request: QueryRequestInput;
+    request?: QueryRequestInput<TField>;
     facets: QueryFacetRequest<TFacetKey>[];
     context?: TContextOverride;
     db?: QueryEngineDb;
     execution?: ResourceQueryExecutionOptions;
   }) => Promise<QueryFacetsResponse<TFacetKey>>;
 }
+
+/**
+ * Any resource, for code that accepts every resource of any engine. Narrow `TContext` to require
+ * a context shape.
+ */
+export type AnyQueryResource<TContext extends GenericObject = any> = QueryResource<
+  any,
+  any,
+  any,
+  any,
+  any,
+  TContext,
+  any,
+  any,
+  any
+>;
 
 /**
  * Options accepted by `defineResource(...)`.
@@ -1648,6 +1885,11 @@ export interface QueryEngineConfig<
    * by the hook is ignored and never reaches the request.
    */
   onQuery?: QueryObserver;
+  /**
+   * Defaults every resource of this engine starts from: pagination, validation limits, facet
+   * behavior and sort nulls. A resource's own `query` settings win, section by section.
+   */
+  defaults?: QueryEngineDefaultsConfig;
 }
 
 /**

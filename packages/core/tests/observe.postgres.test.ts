@@ -172,7 +172,7 @@ describe.skipIf(!fixture.connectionString)("onQuery on PostgreSQL", () => {
   });
 
   it("explains exactly the statements the engine runs", async () => {
-    const requests: Array<[QueryRequestInput, boolean?]> = [
+    const requests: Array<[QueryRequestInput<any>, boolean?]> = [
       [pageRequest()],
       [pageRequest({ pagination: { mode: "offset", pageIndex: 3, pageSize: 5, count: "none" } })],
       [

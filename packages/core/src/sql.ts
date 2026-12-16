@@ -1139,6 +1139,25 @@ export function createQueryResourceUtils<
     return sql.join(branches, sql` union `);
   }
 
+  /**
+   * Where a sort rule puts nulls, and whether `order by` must say it: only when the resource asks
+   * for the opposite of PostgreSQL's default and the column can hold a null. A plain `order by`
+   * keeps the existing indexes (`id desc`, `created_at desc`) serving the sort.
+   */
+  function sortNulls(rule: QueryRequest["sorting"][number], entry: FieldRegistryEntry) {
+    const fallback = rule.dir === "asc" ? "last" : "first";
+    const nullsConfig = resource.queryConfig.sort?.nulls as
+      | { default?: "first" | "last"; fields: Partial<Record<string, "first" | "last">> }
+      | undefined;
+    const wanted = nullsConfig?.fields[rule.key] ?? nullsConfig?.default ?? fallback;
+    const neverNull =
+      entry.source === "root" &&
+      !entry.virtual &&
+      is(entry.column, PgColumn) &&
+      entry.column.notNull;
+    return { nulls: neverNull ? fallback : wanted, explicit: !neverNull && wanted !== fallback };
+  }
+
   function compileOrderBy(
     sorting: QueryRequest["sorting"],
   ): Array<SQL | import("drizzle-orm/pg-core").PgColumn | SQL.Aliased<unknown>> {
@@ -1146,7 +1165,10 @@ export function createQueryResourceUtils<
       const entry = resolveField(rule.key);
       if (!entry || !entry.sortable) return [];
       const direction = rule.dir === "desc" ? desc : asc;
-      return [direction(entry.column as any)];
+      const order = direction(entry.column as any);
+      const { nulls, explicit } = sortNulls(rule, entry);
+      if (!explicit) return [order];
+      return [nulls === "first" ? sql`${order} nulls first` : sql`${order} nulls last`];
     });
   }
 
@@ -1442,16 +1464,27 @@ export function createQueryResourceUtils<
         const value = cursorValues[priorIndex];
         return value === null ? isNull(column as any) : eq(column as any, value as any);
       });
-      const column = fields[index]?.column;
+      const field = fields[index];
+      const column = field?.column;
       const value = cursorValues[index];
+      const nulls = field ? sortNulls(rule, field).nulls : rule.dir === "asc" ? "last" : "first";
+      // After a value: the rows past it, then the nulls when they sort last. After a null: the
+      // values when nulls sort first, nothing when they sort last.
       const comparison =
-        rule.dir === "asc"
+        nulls === "last"
           ? value === null
             ? sql`false`
-            : or(gt(column as any, value as any), isNull(column as any))
+            : or(
+                rule.dir === "asc"
+                  ? gt(column as any, value as any)
+                  : lt(column as any, value as any),
+                isNull(column as any),
+              )
           : value === null
             ? isNotNull(column as any)
-            : lt(column as any, value as any);
+            : rule.dir === "asc"
+              ? gt(column as any, value as any)
+              : lt(column as any, value as any);
       return and(...previousEqualities, comparison);
     });
     return and(range, or(...branches) ?? sql`false`);

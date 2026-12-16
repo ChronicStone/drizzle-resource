@@ -27,6 +27,8 @@ import type {
   QueryFieldPath,
   QueryScopeHandler,
   ResourceQueryConfig,
+  ResourceQueryAccess,
+  ResourceViewQueryable,
 } from "./types.js";
 
 type Columns<S, K extends keyof S> = S[K] extends QueryEngineTable ? S[K]["_"]["columns"] : never;
@@ -75,10 +77,41 @@ type Selection<S, R, M, K extends keyof S, W> = {
 } & {
   [F in keyof W & keyof Relations<R, K>]?:
     | true
-    | ResourceView<S, R, M, Extract<Target<Relations<R, K>[F]>, keyof S>, Nested<W[F]>>;
+    | ViewSelection<S, R, M, Extract<Target<Relations<R, K>[F]>, keyof S>, Nested<W[F]>>;
 };
 
-export type ResourceView<S, R, M, K extends keyof S, W> = { select: Selection<S, R, M, K, W> };
+type ViewSelection<S, R, M, K extends keyof S, W> = { select: Selection<S, R, M, K, W> };
+
+/** The public field paths of a model-aware resource: virtuals in, private columns out. */
+export type ResourceFieldPath<S, R, M, K, W> = 0 extends 1 & S
+  ? any
+  : QueryFieldPath<
+      Extract<ModelSchema<S, M>, QueryEngineSchema>,
+      Extract<R, QueryEngineRelations>,
+      Extract<K, keyof S & keyof R>,
+      W
+    >;
+
+export type ResourceView<S, R, M, K extends keyof S, W> = ViewSelection<S, R, M, K, W> & {
+  /**
+   * What a request using this view may filter, sort, search and facet on. Omitted, the view
+   * only shapes rows. See {@link ResourceViewQueryable}.
+   */
+  queryable?: ResourceViewQueryable<ResourceFieldPath<S, R, M, K, W>>;
+};
+
+/** `defineResource({ defaultView })`: one view for both operations, or one per operation. */
+export type ResourceDefaultView<TViewName extends string = string> =
+  | TViewName
+  | { query?: TViewName; findById?: TViewName };
+
+type DefaultViewName<DV, Op extends "query" | "findById"> = DV extends string
+  ? DV
+  : DV extends { [P in Op]?: infer N }
+    ? N extends string
+      ? N
+      : undefined
+    : undefined;
 
 type ValidateView<S, R, M, K extends keyof S, W, V> = V extends { select: infer Sel }
   ? {
@@ -193,26 +226,48 @@ type ResultRow<
   Name,
   Load,
   Op extends "query" | "findById",
+  DV = undefined,
 > = Name extends keyof V
   ? SelectedRow<D, S, R, M, K, W, V[Name]>
-  : HasModelPolicies<R, M, K, ResolveResourceLoad<W, H, Op, Load>> extends true
-    ? SelectedRow<D, S, R, M, K, ResolveResourceLoad<W, H, Op, Load>, undefined>
-    : ResourceRowForLoad<D, S, R, K, W, Row, ResolveResourceLoad<W, H, Op, Load>>;
+  : [Load] extends [undefined]
+    ? DefaultViewName<DV, Op> extends infer DN
+      ? DN extends keyof V
+        ? SelectedRow<D, S, R, M, K, W, V[DN]>
+        : LoadRow<D, S, R, M, K, W, H, Row, Load, Op>
+      : never
+    : LoadRow<D, S, R, M, K, W, H, Row, Load, Op>;
 
-export type Resource<
+type LoadRow<
   D extends QueryEngineDb,
   S extends QueryEngineSchema,
   R extends QueryEngineRelations,
   M,
   K extends QueryRootKey<D, S>,
   W extends object | undefined,
-  C extends GenericObject,
+  H,
   Row extends GenericObject,
-  H extends ResourceHydrationConfig<W, ResourceHydrationProfiles<W>> | undefined,
-  V,
-  Sum,
+  Load,
+  Op extends "query" | "findById",
+> =
+  HasModelPolicies<R, M, K, ResolveResourceLoad<W, H, Op, Load>> extends true
+    ? SelectedRow<D, S, R, M, K, ResolveResourceLoad<W, H, Op, Load>, undefined>
+    : ResourceRowForLoad<D, S, R, K, W, Row, ResolveResourceLoad<W, H, Op, Load>>;
+
+export type Resource<
+  D extends QueryEngineDb = any,
+  S extends QueryEngineSchema = any,
+  R extends QueryEngineRelations = any,
+  M = any,
+  K extends QueryRootKey<D, S> = any,
+  W extends object | undefined = any,
+  C extends GenericObject = any,
+  Row extends GenericObject = any,
+  H extends ResourceHydrationConfig<W, ResourceHydrationProfiles<W>> | undefined = any,
+  V = any,
+  Sum = any,
+  DV = undefined,
 > = Omit<
-  QueryResource<D, S, R, K, W, C, Row, H>,
+  QueryResource<D, S, R, K, W, C, Row, H, ResourceFieldPath<S, R, M, K, W>>,
   "$infer" | "query" | "findById" | "queryRows" | "scan"
 > & {
   views: V;
@@ -222,11 +277,11 @@ export type Resource<
       : M[Table];
   };
   $infer: Omit<
-    QueryResource<D, S, R, K, W, C, Row, H>["$infer"],
+    QueryResource<D, S, R, K, W, C, Row, H, ResourceFieldPath<S, R, M, K, W>>["$infer"],
     "query" | "findById" | "profiles"
   > & {
-    query: ResultRow<D, S, R, M, K, W, H, Row, V, undefined, undefined, "query">;
-    findById: ResultRow<D, S, R, M, K, W, H, Row, V, undefined, undefined, "findById">;
+    query: ResultRow<D, S, R, M, K, W, H, Row, V, undefined, undefined, "query", DV>;
+    findById: ResultRow<D, S, R, M, K, W, H, Row, V, undefined, undefined, "findById", DV>;
     profiles: {
       [N in keyof QueryResource<D, S, R, K, W, C, Row, H>["$infer"]["profiles"]]: ResultRow<
         D,
@@ -252,14 +307,14 @@ export type Resource<
     const B extends boolean = false,
   >(
     args: {
-      request: QueryRequestInput;
+      request?: QueryRequestInput<ResourceFieldPath<S, R, M, K, W>>;
       context?: C;
       db?: QueryEngineDb;
       execution?: ResourceQueryExecutionOptions;
       summary?: keyof Sum extends never ? never : B;
     } & SelectionArgs<N, L>,
   ): Promise<
-    WithSummary<QueryResponse<ResultRow<D, S, R, M, K, W, H, Row, V, N, L, "query">>, Sum, B>
+    WithSummary<QueryResponse<ResultRow<D, S, R, M, K, W, H, Row, V, N, L, "query", DV>>, Sum, B>
   >;
   findById<
     const N extends Extract<keyof V, string> | undefined = undefined,
@@ -270,26 +325,26 @@ export type Resource<
       context?: C;
       db?: QueryEngineDb;
     } & SelectionArgs<N, L>,
-  ): Promise<ResultRow<D, S, R, M, K, W, H, Row, V, N, L, "findById"> | null>;
+  ): Promise<ResultRow<D, S, R, M, K, W, H, Row, V, N, L, "findById", DV> | null>;
   queryRows<
     const N extends Extract<keyof V, string> | undefined = undefined,
     const L extends ResourceLoad<W, H> | undefined = undefined,
   >(
     args: {
-      request: QueryRequestInput;
+      request?: QueryRequestInput<ResourceFieldPath<S, R, M, K, W>>;
       ids: Array<Row extends { id: infer I } ? I : unknown>;
       context?: C;
       db?: QueryEngineDb;
       execution?: ResourceQueryExecutionOptions;
     } & SelectionArgs<N, L>,
-  ): Promise<ResultRow<D, S, R, M, K, W, H, Row, V, N, L, "query">[]>;
+  ): Promise<ResultRow<D, S, R, M, K, W, H, Row, V, N, L, "query", DV>[]>;
   scan<
     T,
     const N extends Extract<keyof V, string> | undefined = undefined,
     const L extends ResourceLoad<W, H> | undefined = undefined,
   >(
     args: {
-      request?: QueryScanRequest;
+      request?: QueryScanRequest<ResourceFieldPath<S, R, M, K, W>>;
       context?: C;
       db?: QueryEngineDb;
       batchSize?: number;
@@ -297,18 +352,39 @@ export type Resource<
       signal?: AbortSignal;
     } & SelectionArgs<N, L>,
     consume: (
-      batches: AsyncIterable<QueryScanBatch<ResultRow<D, S, R, M, K, W, H, Row, V, N, L, "query">>>,
+      batches: AsyncIterable<
+        QueryScanBatch<ResultRow<D, S, R, M, K, W, H, Row, V, N, L, "query", DV>>
+      >,
     ) => Promise<T>,
   ): Promise<T>;
   querySummary: keyof Sum extends never
     ? never
     : (args: {
-        request: QueryRequestInput;
+        request?: QueryRequestInput<ResourceFieldPath<S, R, M, K, W>>;
         context?: C;
         db?: QueryEngineDb;
         execution?: ResourceQueryExecutionOptions;
       }) => Promise<SummaryResult<Sum>>;
 };
+
+/**
+ * Any resource a model-aware engine defines, for code that accepts every resource: a NestJS
+ * controller helper, a validator factory. Narrow `TContext` to require a context shape.
+ */
+export type AnyResource<TContext extends GenericObject = any> = Resource<
+  any,
+  any,
+  any,
+  any,
+  any,
+  any,
+  TContext,
+  any,
+  any,
+  any,
+  any,
+  any
+>;
 
 export interface ConfiguredEngine<
   D extends QueryEngineDb,
@@ -331,6 +407,7 @@ export interface ConfiguredEngine<
       undefined,
     const V extends Record<string, ResourceView<S, R, M, K, W>> = {},
     const Sum extends SummarySelection = {},
+    const DV extends ResourceDefaultView<Extract<keyof V, string>> | undefined = undefined,
   >(
     root: K,
     options: Omit<DefineResourceOptions<D, S, R, K, W, C, Context, Row, H>, "query"> & {
@@ -344,13 +421,27 @@ export interface ConfiguredEngine<
           W,
           Context
         >,
-        "scope"
+        "scope" | "access"
       > & {
         scope?: QueryScopeHandler<QueryFieldPath<ModelSchema<S, M, true>, R, K, W>, Context>;
+        /**
+         * The fields this caller may query, per request: `{ view }` applies that view's
+         * `queryable` (its selected fields when it has none). Never widens the settings above.
+         */
+        access?: ResourceQueryAccess<
+          ResourceFieldPath<S, R, M, K, W>,
+          Context,
+          Extract<keyof V, string>
+        >;
       };
       views?: V & { [N in keyof V]: ValidateView<S, R, M, K, W, V[N]> };
+      /**
+       * The view `query`, `queryRows`, `scan` and `findById` use when a call names neither a
+       * `view` nor a `load`. A name applies to both operations.
+       */
+      defaultView?: DV;
       summary?: (fields: SummaryFields<S, M, K>) => Sum;
     },
-  ): Resource<D, S, R, M, K, W, Context, Row, H, V, Sum>;
+  ): Resource<D, S, R, M, K, W, Context, Row, H, V, Sum, DV>;
   defineQueryResource: ConfiguredEngine<D, S, R, M, C>["defineResource"];
 }

@@ -2,26 +2,57 @@ import vine, { VineObject } from "@vinejs/vine";
 import type { Infer, InferInput, SchemaTypes } from "@vinejs/vine/types";
 import {
   resolveQueryRequestContract,
+  type QueryCursorPagination,
+  type QueryFacetRequest,
   type QueryFilterCondition,
+  type QueryFilterNode,
+  type QueryOffsetPagination,
+  type QueryPagination,
   type QueryRequest,
   type QueryRequestInput,
-  type QueryOffsetPagination,
-  type QueryCursorPagination,
   type QueryRequestSchemaOverride,
   type QueryResource,
+  type QuerySearchRequest,
+  type QuerySortDescriptor,
 } from "@drizzle-resource/core";
 
-type QueryRequestInputWithoutContext = Omit<QueryRequestInput, "context">;
+/**
+ * The field paths a resource's requests are typed against (`typeof resource.$infer.request`).
+ * `string` for a resource without typed requests: `any`, `AnyResource`, or a plain object.
+ */
+export type QueryRequestSchemaField<TResource> = 0 extends 1 & TResource
+  ? string
+  : TResource extends { $infer: { request: { sorting?: Array<{ key: infer TField }> } } }
+    ? 0 extends 1 & TField
+      ? string
+      : [Extract<TField, string>] extends [never]
+        ? string
+        : Extract<TField, string>
+    : string;
 
-export type QueryRequestVineInput = Partial<
-  Omit<QueryRequestInputWithoutContext, "pagination" | "search">
-> & {
+/** The payload the schema accepts: every key optional, field paths typed against the resource. */
+export interface QueryRequestVineInput<TField extends string = string> {
   pagination?:
     | Partial<QueryOffsetPagination>
     | (Pick<QueryCursorPagination, "mode"> & Partial<Omit<QueryCursorPagination, "mode">>);
-  search?: Partial<QueryRequest["search"]>;
-};
-export type QueryRequestVineOutput = Omit<QueryRequest, "context">;
+  sorting?: QuerySortDescriptor<TField>[];
+  filters?: QueryFilterNode<TField>[];
+  search?: string | Partial<QuerySearchRequest<TField>>;
+  facets?: QueryFacetRequest<TField>[];
+}
+
+/**
+ * The request a validated payload becomes: every key filled in from the resource defaults, and
+ * every field path typed against the resource, so it passes straight to
+ * `resource.query({ request })`. Context is left out; pass it to `resource.query({ context })`.
+ */
+export interface QueryRequestVineOutput<TField extends string = string> {
+  pagination: QueryPagination;
+  sorting: QuerySortDescriptor<TField>[];
+  filters: QueryFilterNode<TField>[];
+  search: QuerySearchRequest<TField>;
+  facets?: QueryFacetRequest<TField>[];
+}
 
 type QueryRequestVineSchemaProperties = {
   pagination: SchemaTypes;
@@ -31,16 +62,17 @@ type QueryRequestVineSchemaProperties = {
   facets: SchemaTypes;
 };
 
-export type QueryRequestVineSchema = VineObject<
+export type QueryRequestVineSchema<TField extends string = string> = VineObject<
   QueryRequestVineSchemaProperties,
-  QueryRequestVineInput,
-  QueryRequestVineOutput,
-  QueryRequestVineOutput
+  QueryRequestVineInput<TField>,
+  QueryRequestVineOutput<TField>,
+  QueryRequestVineOutput<TField>
 >;
 
-export type QueryRequestVineSchemaInput<TSchema extends QueryRequestVineSchema> =
+export type QueryRequestVineSchemaInput<TSchema extends QueryRequestVineSchema<any>> =
   InferInput<TSchema>;
-export type QueryRequestVineSchemaOutput<TSchema extends QueryRequestVineSchema> = Infer<TSchema>;
+export type QueryRequestVineSchemaOutput<TSchema extends QueryRequestVineSchema<any>> =
+  Infer<TSchema>;
 
 const QUERY_FILTER_OPERATORS = [
   "contains",
@@ -195,7 +227,9 @@ function reportRequestErrors(contract: ReturnType<typeof resolveQueryRequestCont
     if (!isRecord(value)) return;
 
     const pagination = isRecord(value.pagination) ? value.pagination : undefined;
-    const mode = pagination?.mode;
+    const mode = pagination
+      ? inferPaginationMode(pagination, contract.defaults.pagination?.mode ?? "offset")
+      : undefined;
     if ((mode === "offset" || mode === "cursor") && !contract.pagination.has(mode)) {
       field.report("Pagination mode is not allowed", "query.pagination.mode", field);
     }
@@ -244,11 +278,25 @@ function isCountMode(value: unknown): value is "none" | "exact" | "capped" | "es
   return value === "none" || value === "exact" || value === "capped" || value === "estimated";
 }
 
-function isValidPaginationInput(value: unknown): boolean {
+/**
+ * Same rule as the engine: an explicit mode wins, then `pageIndex` or `cursor` say which
+ * pagination is meant, otherwise the default mode applies. Mixed keys fail the strict schemas.
+ */
+function inferPaginationMode(
+  pagination: Record<string, unknown>,
+  defaultMode: "offset" | "cursor",
+): unknown {
+  if (pagination.mode !== undefined) return pagination.mode;
+  if (pagination.pageIndex !== undefined) return "offset";
+  if (pagination.cursor !== undefined) return "cursor";
+  return defaultMode;
+}
+
+function isValidPaginationInput(value: unknown, defaultMode: "offset" | "cursor"): boolean {
   if (!isRecord(value)) return false;
 
-  const mode = value.mode;
-  if (mode !== undefined && mode !== "offset" && mode !== "cursor") return false;
+  if (value.mode !== undefined && value.mode !== "offset" && value.mode !== "cursor") return false;
+  const mode = inferPaginationMode(value, defaultMode);
 
   const allowedKeys =
     mode === "cursor"
@@ -268,19 +316,24 @@ function isValidPaginationInput(value: unknown): boolean {
   return true;
 }
 
-function isValidRequestShape(value: Record<string, unknown>): boolean {
+function isValidRequestShape(
+  value: Record<string, unknown>,
+  defaultMode: "offset" | "cursor",
+): boolean {
   if (!hasOnlyKeys(value, ["pagination", "sorting", "filters", "search", "facets"])) return false;
 
-  if (hasOwnValue(value, "pagination") && !isValidPaginationInput(value.pagination)) {
+  if (hasOwnValue(value, "pagination") && !isValidPaginationInput(value.pagination, defaultMode)) {
     return false;
   }
   if (hasOwnValue(value, "sorting") && !Array.isArray(value.sorting)) return false;
   if (hasOwnValue(value, "filters") && !Array.isArray(value.filters)) return false;
 
   if (hasOwnValue(value, "search")) {
-    if (!isRecord(value.search) || !hasOnlyKeys(value.search, ["value", "fields"])) return false;
-    if (value.search.value !== undefined && typeof value.search.value !== "string") return false;
-    if (value.search.fields !== undefined && !Array.isArray(value.search.fields)) return false;
+    if (typeof value.search !== "string") {
+      if (!isRecord(value.search) || !hasOnlyKeys(value.search, ["value", "fields"])) return false;
+      if (value.search.value !== undefined && typeof value.search.value !== "string") return false;
+      if (value.search.fields !== undefined && !Array.isArray(value.search.fields)) return false;
+    }
   }
 
   if (hasOwnValue(value, "facets") && !Array.isArray(value.facets)) return false;
@@ -294,23 +347,21 @@ function normalizeRequestDefaults(
   return vine.createRule((value, _options, field) => {
     if (!isRecord(value)) return;
 
-    if (!isValidRequestShape(value)) {
+    const defaults = contract.defaults.pagination;
+    const defaultMode = defaults?.mode ?? "offset";
+    if (!isValidRequestShape(value, defaultMode)) {
       for (const key of ["pagination", "sorting", "filters", "search", "facets"]) {
         if (value[key] === null) field.report(`The ${key} field must be defined`, "strict", field);
       }
       return;
     }
 
-    const defaults = contract.defaults.pagination;
-    const defaultMode = defaults?.mode ?? "offset";
     const defaultPageIndex = defaults?.pageIndex ?? 1;
     const defaultPageSize = Math.min(defaults?.pageSize ?? 25, contract.limits.maxPageSize);
     const defaultCount = defaults?.count ?? (defaultMode === "cursor" ? "none" : "exact");
     const paginationInput = isRecord(value.pagination) ? value.pagination : {};
     const mode = hasOwnValue(value, "pagination")
-      ? paginationInput.mode === "cursor"
-        ? "cursor"
-        : "offset"
+      ? inferPaginationMode(paginationInput, defaultMode)
       : defaultMode;
     const pagination =
       mode === "cursor"
@@ -346,7 +397,12 @@ function normalizeRequestDefaults(
         ? value.sorting
         : [...(contract.defaults.sorting ?? [])];
     const filters = Array.isArray(value.filters) ? value.filters : [];
-    const searchInput = isRecord(value.search) ? value.search : {};
+    const searchInput =
+      typeof value.search === "string"
+        ? { value: value.search }
+        : isRecord(value.search)
+          ? value.search
+          : {};
     const search = {
       value: typeof searchInput.value === "string" ? searchInput.value : "",
       fields:
@@ -404,10 +460,16 @@ function requestSchemaProperties(
       dir: vine.enum(QUERY_SORT_DIRECTIONS),
     }),
   );
-  const search = strictObject({
-    value: vine.string().optional(),
-    fields: vine.array(allowedStringSchema(contract.search, "Search field")).optional(),
-  });
+  const search = vine.union([
+    vine.union.if((value) => typeof value === "string", vine.string()),
+    vine.union.else(
+      strictObject({
+        value: vine.string().optional(),
+        fields: vine.array(allowedStringSchema(contract.search, "Search field")).optional(),
+      }),
+    ),
+  ]);
+  const defaultMode = contract.defaults.pagination?.mode ?? "offset";
   const facets = vine
     .array(
       strictObject({
@@ -429,7 +491,10 @@ function requestSchemaProperties(
   return {
     pagination: vine
       .union([
-        vine.union.if((value) => isRecord(value) && value.mode === "cursor", cursorPagination),
+        vine.union.if(
+          (value) => isRecord(value) && inferPaginationMode(value, defaultMode) === "cursor",
+          cursorPagination,
+        ),
         vine.union.else(offsetPagination),
       ])
       .optional(),
@@ -440,6 +505,11 @@ function requestSchemaProperties(
   };
 }
 
+/** Build a strict transport schema from a resource's request contract. */
+export function requestSchema<TResource extends QueryRequestVineResource>(
+  resource: TResource,
+  override?: QueryRequestSchemaOverride,
+): QueryRequestVineSchema<QueryRequestSchemaField<TResource>>;
 export function requestSchema(
   resource: QueryRequestVineResource,
   override?: QueryRequestSchemaOverride,

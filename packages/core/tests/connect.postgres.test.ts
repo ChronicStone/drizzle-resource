@@ -73,7 +73,7 @@ describe.skipIf(!connectionString)("engine.connect", () => {
     await pool.end();
   });
 
-  const request: QueryRequestInput = {
+  const request: QueryRequestInput<any> = {
     pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "exact" },
     filters: [],
     search: { value: "", fields: [] },

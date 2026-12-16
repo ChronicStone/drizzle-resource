@@ -6,7 +6,7 @@ import { z } from "zod";
 import { createQueryEngine, virtual } from "../../core/index.js";
 
 import { requestSchema, responseSchema } from "../index.js";
-import type { QueryRequestSchemaOutput } from "../index.js";
+import type { QueryRequestSchemaField, QueryRequestSchemaOutput } from "../index.js";
 
 const customers = pgTable("customers", {
   id: uuid().primaryKey(),
@@ -266,7 +266,12 @@ describe("requestSchema types", () => {
   it("parses to a typed request, not any", () => {
     const parsed = requestSchema(resource).parse({});
     expectTypeOf(parsed).not.toBeAny();
-    expectTypeOf(parsed).toEqualTypeOf<QueryRequestSchemaOutput>();
+    expectTypeOf(parsed).toEqualTypeOf<
+      QueryRequestSchemaOutput<QueryRequestSchemaField<typeof resource>>
+    >();
+    expectTypeOf<(typeof parsed.sorting)[number]["key"]>().toEqualTypeOf<
+      "id" | "customerId" | "reference" | "customer.id" | "customer.name"
+    >();
     expectTypeOf(parsed.pagination.pageSize).toEqualTypeOf<number>();
   });
 });

@@ -26,7 +26,8 @@ export type IndexFindingRule =
   | "many-to-many-facet"
   | "search-numbers"
   | "open-surface"
-  | "exact-count-large-table";
+  | "exact-count-large-table"
+  | "case-sensitive-non-text";
 
 /** One thing `checkIndexes()` found, in plain data. */
 export interface IndexFinding {
@@ -81,6 +82,11 @@ export interface IndexCheckTarget {
   trustedFields: Map<string, FieldRegistryEntry>;
   scope?: (filters: any, context: any) => QueryFilterInput;
   sortDefaults: readonly { key: string; dir: "asc" | "desc" }[];
+  /** Resolved `sort.nulls`: where each sort puts nulls when it is not PostgreSQL's default. */
+  sortNulls?: {
+    default?: "first" | "last";
+    fields: Partial<Record<string, "first" | "last">>;
+  };
   search: { explicit: boolean; allowed: readonly string[]; defaults: readonly string[] };
   facets: { explicit: boolean; allowed: readonly string[] };
   caseSensitive: ReadonlySet<string>;
@@ -392,6 +398,8 @@ interface Step {
 
 interface SortStep extends Step {
   dir: "asc" | "desc";
+  /** Where the sort puts nulls. Omitted: PostgreSQL's default for the direction. */
+  nulls?: "first" | "last";
   /** Appended by the engine so that cursors and pages are stable. */
   tieBreaker: boolean;
 }
@@ -506,7 +514,7 @@ function servedSteps(need: Need, index: IndexInfo, options: MatchOptions) {
     const key = index.keys[position + served];
     if (!key || key.id !== step.id) break;
     const nulls = step.nullable && !options.ignoreNulls;
-    const wantedNulls = defaultNulls(step.dir);
+    const wantedNulls = step.nulls ?? defaultNulls(step.dir);
     forward &&= key.dir === step.dir && (!nulls || key.nulls === wantedNulls);
     backward &&=
       key.dir !== step.dir && (!nulls || flip(key.nulls, "first", "last") === wantedNulls);
@@ -606,10 +614,19 @@ function buildFix(source: IndexSource, need: Need): { drizzle: string; sql: stri
       statements.push(`lower(${quoteIdentifier(dbName)})`);
       continue;
     }
+    // Drizzle's index columns put nulls last in both directions; SQL follows PostgreSQL's default.
+    const nulls = "dir" in step ? ((step as SortStep).nulls ?? defaultNulls(dir)) : "last";
+    const nullsFirst = step.nullable && nulls === "first";
     drizzle.push(
-      dir === "desc" ? `${reference}.desc()${step.nullable ? ".nullsFirst()" : ""}` : reference,
+      dir === "desc"
+        ? `${reference}.desc()${nullsFirst ? ".nullsFirst()" : ""}`
+        : nullsFirst
+          ? `${reference}.asc().nullsFirst()`
+          : reference,
     );
-    statements.push(`${quoteIdentifier(dbName)}${dir === "desc" ? " desc" : ""}`);
+    statements.push(
+      `${quoteIdentifier(dbName)}${dir === "desc" ? " desc" : ""}${step.nullable && nulls !== defaultNulls(dir) ? ` nulls ${nulls}` : ""}`,
+    );
   }
   const indexName = `${tableName}_${labels.join("_")}${conditions.length > 0 ? "_partial" : ""}_idx`
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
@@ -802,8 +819,12 @@ function scopeFacts(analysis: Pick<Analysis, "target" | "source" | "scope">) {
   return { byField, columns, nullColumns: [...nullColumns.values()] };
 }
 
-function describeSort(sort: readonly { field: string; dir: "asc" | "desc" }[]) {
-  return sort.map((step) => `${step.field} ${step.dir}`).join(", ");
+function describeSort(
+  sort: readonly { field: string; dir: "asc" | "desc"; nulls?: "first" | "last" }[],
+) {
+  return sort
+    .map((step) => `${step.field} ${step.dir}${step.nulls ? ` nulls ${step.nulls}` : ""}`)
+    .join(", ");
 }
 
 function listFields(fields: readonly string[], limit = 6) {
@@ -868,7 +889,17 @@ function sortSteps(
       unknown = true;
       continue;
     }
-    steps.push({ ...step, dir: rule.dir, tieBreaker: rule.tieBreaker });
+    const configured =
+      analysis.target.sortNulls?.fields[rule.key] ?? analysis.target.sortNulls?.default;
+    steps.push({
+      ...step,
+      dir: rule.dir,
+      tieBreaker: rule.tieBreaker,
+      // A column that cannot hold null keeps a plain `order by`, whatever `sort.nulls` says.
+      ...(step.nullable && configured !== undefined && configured !== defaultNulls(rule.dir)
+        ? { nulls: configured }
+        : {}),
+    });
   }
   return { steps, through, unknown };
 }
@@ -933,7 +964,9 @@ function hintsFor(need: Need, indexes: IndexInfo[]) {
     const loose = evaluate(need, indexes, { ignoreNulls: true });
     if (loose.kind === "served") {
       hints.push(
-        `index ${loose.index} has the columns but puts nulls last on a descending column: PostgreSQL sorts nulls first, so use .desc().nullsFirst()`,
+        need.sort.some((step) => step.nulls !== undefined)
+          ? `index ${loose.index} has the columns but orders nulls differently from the sort, which sets sort.nulls: rebuild it with the null order of the fix`
+          : `index ${loose.index} has the columns but puts nulls last on a descending column: PostgreSQL sorts nulls first, so use .desc().nullsFirst()`,
       );
     }
   }
@@ -1189,6 +1222,23 @@ function checkSearch(analysis: Analysis) {
   }
 }
 
+/** `filters.caseSensitive` only changes text comparisons: anything else is a no-op to remove. */
+function checkCaseSensitive(analysis: Analysis) {
+  const { target } = analysis;
+  const fields = [...target.caseSensitive].filter((field) => {
+    const entry = target.trustedFields.get(field);
+    return entry !== undefined && !isTextEntry(entry);
+  });
+  if (fields.length === 0) return;
+  add(
+    analysis,
+    "warn",
+    "case-sensitive-non-text",
+    `filters.caseSensitive lists ${listFields(fields)}, which ${fields.length === 1 ? "is" : "are"} not text (an enum, a number, a uuid...): only text is compared without case, so ${fields.length === 1 ? "it changes" : "they change"} nothing. Remove ${fields.length === 1 ? "it" : "them"}`,
+    fields,
+  );
+}
+
 function checkLiveSearch(analysis: Analysis) {
   const { target, source } = analysis;
   const threshold = analysis.options.largeTable?.search ?? 100_000;
@@ -1403,6 +1453,7 @@ function analyze(
   }
   checkFacets(analysis);
   checkSearch(analysis);
+  checkCaseSensitive(analysis);
   if (live) {
     checkLiveSearch(analysis);
     checkLiveCount(analysis);

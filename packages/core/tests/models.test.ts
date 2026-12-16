@@ -92,7 +92,7 @@ const nested = engine.defineResource("entries", {
     defaults: { select: { account: true } },
   },
 });
-const request: QueryRequestInput = {
+const request: QueryRequestInput<any> = {
   pagination: { mode: "offset", pageIndex: 1, pageSize: 1, count: "exact" },
   filters: [],
   search: { value: "", fields: [] },
@@ -302,6 +302,7 @@ describe("model and view definitions", () => {
         context,
         request: {
           ...request,
+          // @ts-expect-error private fields are not public field paths
           filters: [{ type: "condition", key: "secret", operator: "is", value: "never" }],
         },
       }),

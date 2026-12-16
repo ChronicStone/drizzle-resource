@@ -1,7 +1,13 @@
 import { getColumns } from "drizzle-orm";
 import { createSelectSchema } from "drizzle-orm/valibot";
 import * as v from "valibot";
-import type { QueryRequest } from "@drizzle-resource/core";
+import type {
+  QueryFacetRequest,
+  QueryFilterNode,
+  QueryPagination,
+  QuerySearchRequest,
+  QuerySortDescriptor,
+} from "@drizzle-resource/core";
 
 export type QueryValibotIntegrationConfig = { readonly package: "valibot" };
 
@@ -338,13 +344,38 @@ function responseRelations(resource: any, load?: string) {
   return defaultProfile ? resource.hydration.profiles[defaultProfile] : resource.relations;
 }
 
-/** Build a strict transport schema from a resource's request contract. */
 /**
- * The request a parsed schema returns: every key filled in from the resource defaults.
+ * The field paths a resource's requests are typed against (`typeof resource.$infer.request`).
+ * `string` for a resource without typed requests: `any`, `AnyResource`, or a plain object.
+ */
+export type QueryRequestSchemaField<TResource> = 0 extends 1 & TResource
+  ? string
+  : TResource extends { $infer: { request: { sorting?: Array<{ key: infer TField }> } } }
+    ? 0 extends 1 & TField
+      ? string
+      : [Extract<TField, string>] extends [never]
+        ? string
+        : Extract<TField, string>
+    : string;
+
+/**
+ * The request a parsed schema returns: every key filled in from the resource defaults, and every
+ * field path typed against the resource, so it passes straight to `resource.query({ request })`.
  * Context is left out; pass it to `resource.query({ context })` on the server.
  */
-export type QueryRequestSchemaOutput = Omit<QueryRequest, "context">;
+export interface QueryRequestSchemaOutput<TField extends string = string> {
+  pagination: QueryPagination;
+  sorting: QuerySortDescriptor<TField>[];
+  filters: QueryFilterNode<TField>[];
+  search: QuerySearchRequest<TField>;
+  facets?: QueryFacetRequest<TField>[];
+}
 
+/** Build a strict transport schema from a resource's request contract. */
+export function requestSchema<TResource>(
+  resource: TResource,
+  override?: QueryRequestSchemaOverride,
+): v.GenericSchema<unknown, QueryRequestSchemaOutput<QueryRequestSchemaField<TResource>>>;
 export function requestSchema(
   resource: any,
   override?: QueryRequestSchemaOverride,
@@ -407,7 +438,7 @@ export function requestSchema(
     v.maxValue(contract.limits.maxPageSize),
   );
   const offsetPagination = v.strictObject({
-    mode: v.optional(v.literal("offset"), "offset"),
+    mode: v.literal("offset"),
     pageIndex: v.optional(
       Number.isFinite(contract.limits.maxPageIndex)
         ? v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(contract.limits.maxPageIndex))
@@ -432,6 +463,20 @@ export function requestSchema(
       defaultMode === "cursor" ? defaultCount : "none",
     ),
   });
+  // Same rule as the engine: an explicit mode wins, then `pageIndex` or `cursor` say which
+  // pagination is meant, otherwise the default mode applies. Mixed keys fail the strict schemas.
+  const inferPaginationMode = (input: unknown) => {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return input;
+    const record = input as Record<string, unknown>;
+    if (record.mode !== undefined) return input;
+    const mode =
+      record.pageIndex !== undefined
+        ? "offset"
+        : record.cursor !== undefined
+          ? "cursor"
+          : defaultMode;
+    return { ...record, mode };
+  };
   const paginationDefault =
     defaultMode === "cursor"
       ? { mode: "cursor" as const, cursor: null, pageSize: defaultPageSize, count: defaultCount }
@@ -446,6 +491,8 @@ export function requestSchema(
   return v.strictObject({
     pagination: v.optional(
       v.pipe(
+        v.unknown(),
+        v.transform(inferPaginationMode),
         v.union([offsetPagination, cursorPagination]),
         v.check(
           (pagination) => contract.pagination.has(pagination.mode),
@@ -478,16 +525,20 @@ export function requestSchema(
       [],
     ),
     search: v.optional(
-      v.strictObject({
-        value: v.optional(v.string(), ""),
-        fields: v.optional(
-          v.pipe(
-            v.array(allowedString(contract.search, "Search field")),
-            v.transform((value) => (value.length > 0 ? value : defaultSearchFields)),
+      v.pipe(
+        v.unknown(),
+        v.transform((input) => (typeof input === "string" ? { value: input } : input)),
+        v.strictObject({
+          value: v.optional(v.string(), ""),
+          fields: v.optional(
+            v.pipe(
+              v.array(allowedString(contract.search, "Search field")),
+              v.transform((value) => (value.length > 0 ? value : defaultSearchFields)),
+            ),
+            defaultSearchFields,
           ),
-          defaultSearchFields,
-        ),
-      }),
+        }),
+      ),
       { value: "", fields: defaultSearchFields },
     ),
     facets: v.optional(
@@ -669,10 +720,12 @@ export function responseSchema(
   const override = hydrationOptions
     ? hydrationOptions.override
     : (options as QueryResponseSchemaOverride | undefined);
-  const view =
-    hydrationOptions?.view === undefined ? undefined : resource.views?.[hydrationOptions.view];
-  if (hydrationOptions?.view !== undefined && !view)
-    throw new Error(`Unknown view "${hydrationOptions.view}"`);
+  // An explicit `view` wins; an explicit `load` opts out of the default view, as in `query()`.
+  const viewName =
+    hydrationOptions?.view ??
+    (hydrationOptions?.load === undefined ? resource.defaultViews?.query : undefined);
+  const view = viewName === undefined ? undefined : resource.views?.[viewName];
+  if (viewName !== undefined && !view) throw new Error(`Unknown view "${viewName}"`);
   const row = responseRowSchema(
     resource,
     String(resource.key),

@@ -10,7 +10,6 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 
 import { createQueryEngine } from "@drizzle-resource/core";
-import type { QueryRequestInput } from "@drizzle-resource/core";
 import { requestSchema } from "../../zod/index.js";
 import { DrizzleResourceModule, InjectResource, ResourceQueryPipe } from "../index.js";
 
@@ -39,6 +38,8 @@ const accountsResource = engine.defineResource("accounts", {
   },
 });
 const accountQuery = requestSchema(accountsResource);
+// The request, typed against this resource's field paths.
+type AccountRequest = typeof accountsResource.$infer.request;
 
 // A Drizzle provider the app already has.
 const DRIZZLE = Symbol("drizzle");
@@ -49,7 +50,7 @@ class AccountService {
     @InjectResource(accountsResource) private readonly resource: typeof accountsResource,
   ) {}
 
-  list(org: string, request: QueryRequestInput) {
+  list(org: string, request: AccountRequest) {
     return this.resource.query({ request, context: { org } });
   }
 }
@@ -59,15 +60,13 @@ class AccountController {
   constructor(@Inject(AccountService) private readonly service: AccountService) {}
 
   @Post("query")
-  list(@Body(new ResourceQueryPipe(accountQuery)) request: QueryRequestInput) {
+  list(@Body(new ResourceQueryPipe(accountQuery)) request: AccountRequest) {
     return this.service.list("a", request);
   }
 
   // A function validator that throws, as `schema.parse` does.
   @Post("parsed")
-  parsed(
-    @Body(new ResourceQueryPipe((body) => accountQuery.parse(body))) request: QueryRequestInput,
-  ) {
+  parsed(@Body(new ResourceQueryPipe((body) => accountQuery.parse(body))) request: AccountRequest) {
     return this.service.list("a", request);
   }
 }

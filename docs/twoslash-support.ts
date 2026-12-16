@@ -40,7 +40,8 @@ export {
 export const scaleDb = drizzle.mock({ relations: scaleRelations });
 export const scaleDbAfter = drizzle.mock({ relations: scaleRelationsAfter });
 
-export const request: QueryRequest = {
+// A full request, accepted by the typed `ordersResource` methods and by code that takes a `QueryRequest`.
+export const request: QueryRequest & typeof ordersResource.$infer.request = {
   context: {},
   facets: [{ key: "status", limit: 10, mode: "exclude-self" }],
   filters: [],

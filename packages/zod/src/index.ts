@@ -1,7 +1,13 @@
 import { getColumns } from "drizzle-orm";
 import { createSelectSchema } from "drizzle-orm/zod";
 import { z } from "zod";
-import type { QueryRequest } from "@drizzle-resource/core";
+import type {
+  QueryFacetRequest,
+  QueryFilterNode,
+  QueryPagination,
+  QuerySearchRequest,
+  QuerySortDescriptor,
+} from "@drizzle-resource/core";
 
 export type QueryZodIntegrationConfig = { readonly package: "zod" };
 
@@ -332,17 +338,39 @@ function responseRelations(resource: any, load?: string) {
   return defaultProfile ? resource.hydration.profiles[defaultProfile] : resource.relations;
 }
 
-/** Build a strict transport schema from a resource's request contract. */
 /**
- * The request a parsed schema returns: every key filled in from the resource defaults.
+ * The field paths a resource's requests are typed against (`typeof resource.$infer.request`).
+ * `string` for a resource without typed requests: `any`, `AnyResource`, or a plain object.
+ */
+export type QueryRequestSchemaField<TResource> = 0 extends 1 & TResource
+  ? string
+  : TResource extends { $infer: { request: { sorting?: Array<{ key: infer TField }> } } }
+    ? 0 extends 1 & TField
+      ? string
+      : [Extract<TField, string>] extends [never]
+        ? string
+        : Extract<TField, string>
+    : string;
+
+/**
+ * The request a parsed schema returns: every key filled in from the resource defaults, and every
+ * field path typed against the resource, so it passes straight to `resource.query({ request })`.
  * Context is left out; pass it to `resource.query({ context })` on the server.
  */
-export type QueryRequestSchemaOutput = Omit<QueryRequest, "context">;
+export interface QueryRequestSchemaOutput<TField extends string = string> {
+  pagination: QueryPagination;
+  sorting: QuerySortDescriptor<TField>[];
+  filters: QueryFilterNode<TField>[];
+  search: QuerySearchRequest<TField>;
+  facets?: QueryFacetRequest<TField>[];
+}
 
-export function requestSchema(
-  resource: any,
+/** Build a strict transport schema from a resource's request contract. */
+export function requestSchema<TResource>(
+  resource: TResource,
   override?: QueryRequestSchemaOverride,
-): z.ZodType<QueryRequestSchemaOutput> {
+): z.ZodType<QueryRequestSchemaOutput<QueryRequestSchemaField<TResource>>>;
+export function requestSchema(resource: any, override?: QueryRequestSchemaOverride): z.ZodType {
   const contract = resolveQueryRequestContract(resource, override);
   const enums = enumFilterValues(resource, contract.filters);
   const filter: z.ZodType<any> = z.lazy(() =>
@@ -391,7 +419,7 @@ export function requestSchema(
 
   const pageSize = z.number().int().positive().max(contract.limits.maxPageSize);
   const offsetPagination = z.strictObject({
-    mode: z.literal("offset").default("offset"),
+    mode: z.literal("offset"),
     pageIndex: (Number.isFinite(contract.limits.maxPageIndex)
       ? z.number().int().positive().max(contract.limits.maxPageIndex)
       : z.number().int().positive()
@@ -409,6 +437,20 @@ export function requestSchema(
       .enum(["none", "exact", "capped", "estimated"])
       .default(defaultMode === "cursor" ? defaultCount : "none"),
   });
+  // Same rule as the engine: an explicit mode wins, then `pageIndex` or `cursor` say which
+  // pagination is meant, otherwise the default mode applies. Mixed keys fail the strict schemas.
+  const inferPaginationMode = (input: unknown) => {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return input;
+    const record = input as Record<string, unknown>;
+    if (record.mode !== undefined) return input;
+    const mode =
+      record.pageIndex !== undefined
+        ? "offset"
+        : record.cursor !== undefined
+          ? "cursor"
+          : defaultMode;
+    return { ...record, mode };
+  };
   const paginationDefault =
     defaultMode === "cursor"
       ? { mode: "cursor" as const, cursor: null, pageSize: defaultPageSize, count: defaultCount }
@@ -421,7 +463,7 @@ export function requestSchema(
 
   return z.strictObject({
     pagination: z
-      .union([offsetPagination, cursorPagination])
+      .preprocess(inferPaginationMode, z.union([offsetPagination, cursorPagination]))
       .refine(
         (pagination) => contract.pagination.has(pagination.mode),
         "Pagination mode is not allowed",
@@ -445,13 +487,16 @@ export function requestSchema(
       )
       .default([]),
     search: z
-      .object({
-        value: z.string().default(""),
-        fields: z
-          .array(allowedString(contract.search, "Search field"))
-          .transform((value) => (value.length > 0 ? value : defaultSearchFields))
-          .default(defaultSearchFields),
-      })
+      .preprocess(
+        (input) => (typeof input === "string" ? { value: input } : input),
+        z.object({
+          value: z.string().default(""),
+          fields: z
+            .array(allowedString(contract.search, "Search field"))
+            .transform((value) => (value.length > 0 ? value : defaultSearchFields))
+            .default(defaultSearchFields),
+        }),
+      )
       .default({ value: "", fields: defaultSearchFields }),
     facets: z
       .array(
@@ -621,10 +666,12 @@ export function responseSchema(
   const override = hydrationOptions
     ? hydrationOptions.override
     : (options as QueryResponseSchemaOverride | undefined);
-  const view =
-    hydrationOptions?.view === undefined ? undefined : resource.views?.[hydrationOptions.view];
-  if (hydrationOptions?.view !== undefined && !view)
-    throw new Error(`Unknown view "${hydrationOptions.view}"`);
+  // An explicit `view` wins; an explicit `load` opts out of the default view, as in `query()`.
+  const viewName =
+    hydrationOptions?.view ??
+    (hydrationOptions?.load === undefined ? resource.defaultViews?.query : undefined);
+  const view = viewName === undefined ? undefined : resource.views?.[viewName];
+  if (viewName !== undefined && !view) throw new Error(`Unknown view "${viewName}"`);
   const row = responseRowSchema(
     resource,
     String(resource.key),
