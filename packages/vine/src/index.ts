@@ -2,26 +2,57 @@ import vine, { VineObject } from "@vinejs/vine";
 import type { Infer, InferInput, SchemaTypes } from "@vinejs/vine/types";
 import {
   resolveQueryRequestContract,
+  type QueryCursorPagination,
+  type QueryFacetRequest,
   type QueryFilterCondition,
+  type QueryFilterNode,
+  type QueryOffsetPagination,
+  type QueryPagination,
   type QueryRequest,
   type QueryRequestInput,
-  type QueryOffsetPagination,
-  type QueryCursorPagination,
   type QueryRequestSchemaOverride,
   type QueryResource,
+  type QuerySearchRequest,
+  type QuerySortDescriptor,
 } from "@drizzle-resource/core";
 
-type QueryRequestInputWithoutContext = Omit<QueryRequestInput, "context">;
+/**
+ * The field paths a resource's requests are typed against (`typeof resource.$infer.request`).
+ * `string` for a resource without typed requests: `any`, `AnyResource`, or a plain object.
+ */
+export type QueryRequestSchemaField<TResource> = 0 extends 1 & TResource
+  ? string
+  : TResource extends { $infer: { request: { sorting?: Array<{ key: infer TField }> } } }
+    ? 0 extends 1 & TField
+      ? string
+      : [Extract<TField, string>] extends [never]
+        ? string
+        : Extract<TField, string>
+    : string;
 
-export type QueryRequestVineInput = Partial<
-  Omit<QueryRequestInputWithoutContext, "pagination" | "search">
-> & {
+/** The payload the schema accepts: every key optional, field paths typed against the resource. */
+export interface QueryRequestVineInput<TField extends string = string> {
   pagination?:
     | Partial<QueryOffsetPagination>
     | (Pick<QueryCursorPagination, "mode"> & Partial<Omit<QueryCursorPagination, "mode">>);
-  search?: Partial<QueryRequest["search"]>;
-};
-export type QueryRequestVineOutput = Omit<QueryRequest, "context">;
+  sorting?: QuerySortDescriptor<TField>[];
+  filters?: QueryFilterNode<TField>[];
+  search?: Partial<QuerySearchRequest<TField>>;
+  facets?: QueryFacetRequest<TField>[];
+}
+
+/**
+ * The request a validated payload becomes: every key filled in from the resource defaults, and
+ * every field path typed against the resource, so it passes straight to
+ * `resource.query({ request })`. Context is left out; pass it to `resource.query({ context })`.
+ */
+export interface QueryRequestVineOutput<TField extends string = string> {
+  pagination: QueryPagination;
+  sorting: QuerySortDescriptor<TField>[];
+  filters: QueryFilterNode<TField>[];
+  search: QuerySearchRequest<TField>;
+  facets?: QueryFacetRequest<TField>[];
+}
 
 type QueryRequestVineSchemaProperties = {
   pagination: SchemaTypes;
@@ -31,16 +62,17 @@ type QueryRequestVineSchemaProperties = {
   facets: SchemaTypes;
 };
 
-export type QueryRequestVineSchema = VineObject<
+export type QueryRequestVineSchema<TField extends string = string> = VineObject<
   QueryRequestVineSchemaProperties,
-  QueryRequestVineInput,
-  QueryRequestVineOutput,
-  QueryRequestVineOutput
+  QueryRequestVineInput<TField>,
+  QueryRequestVineOutput<TField>,
+  QueryRequestVineOutput<TField>
 >;
 
-export type QueryRequestVineSchemaInput<TSchema extends QueryRequestVineSchema> =
+export type QueryRequestVineSchemaInput<TSchema extends QueryRequestVineSchema<any>> =
   InferInput<TSchema>;
-export type QueryRequestVineSchemaOutput<TSchema extends QueryRequestVineSchema> = Infer<TSchema>;
+export type QueryRequestVineSchemaOutput<TSchema extends QueryRequestVineSchema<any>> =
+  Infer<TSchema>;
 
 const QUERY_FILTER_OPERATORS = [
   "contains",
@@ -440,6 +472,11 @@ function requestSchemaProperties(
   };
 }
 
+/** Build a strict transport schema from a resource's request contract. */
+export function requestSchema<TResource extends QueryRequestVineResource>(
+  resource: TResource,
+  override?: QueryRequestSchemaOverride,
+): QueryRequestVineSchema<QueryRequestSchemaField<TResource>>;
 export function requestSchema(
   resource: QueryRequestVineResource,
   override?: QueryRequestSchemaOverride,
