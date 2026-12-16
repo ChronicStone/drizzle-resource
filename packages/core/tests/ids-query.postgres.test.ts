@@ -265,6 +265,13 @@ describe.skipIf(!connectionString)("resource.idsQuery", () => {
     void ids.where;
   });
 
+  it("exposes no builder method that could replace the scope at runtime", () => {
+    const ids = resource.idsQuery({ request: request() }) as unknown as Record<string, unknown>;
+    expect(Object.keys(ids).sort()).toEqual(["_", "as", "getSQL", "getSelectedFields", "toSQL"]);
+    expect("where" in ids || "leftJoin" in ids || "limit" in ids || "$dynamic" in ids).toBe(false);
+    expect(Object.isFrozen(ids)).toBe(true);
+  });
+
   it("validates the request as queryIds does", () => {
     expect(() =>
       resource.idsQuery({
@@ -275,12 +282,22 @@ describe.skipIf(!connectionString)("resource.idsQuery", () => {
     ).toThrow(/Unknown filter field "unknown"/);
   });
 
-  it("refuses a resource with a custom ids strategy", () => {
-    const custom = engine.defineResource("items", {
+  it("refuses a resource with a custom ids or query strategy", () => {
+    const customIds = engine.defineResource("items", {
       strategy: {
         ids: async () => ({ ids: [], pageInfo: { mode: "offset" } as any }),
       },
     });
-    expect(() => custom.idsQuery({ request: request() })).toThrow(/custom ids strategy/);
+    expect(() => customIds.idsQuery({ request: request() })).toThrow(
+      /custom query or ids strategy/,
+    );
+    const customQuery = engine.defineResource("items", {
+      strategy: {
+        query: async () => ({ rows: [], pageInfo: { mode: "offset" } as any }),
+      },
+    });
+    expect(() => customQuery.idsQuery({ request: request() })).toThrow(
+      /custom query or ids strategy/,
+    );
   });
 });

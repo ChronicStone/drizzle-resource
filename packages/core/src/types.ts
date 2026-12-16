@@ -290,7 +290,8 @@ export interface QueryIdsResponse<TId = unknown> {
  * search>`, without order or page. Embed it rather than run it: `inArray(table.id, ids)`,
  * `exists(...)`, `db.$with("ids").as(ids)` or `ids.as("ids")`.
  *
- * Its `where` is already set and holds the resource scope, so the type offers no `where`.
+ * Its `where` holds the resource scope, so it is not a query builder: it has no `where`, joins
+ * or limits, at runtime or in its type.
  */
 export interface QueryIdsSubquery<
   TSelection extends ColumnsSelection = { id: unknown },
@@ -298,6 +299,8 @@ export interface QueryIdsSubquery<
 > extends SQLWrapper {
   readonly _: { selectedFields: TSelection; result: Array<{ id: TId }>; config?: unknown };
   getSQL(): SQL;
+  /** The selected `{ id }` field, as `db.$with(...).as(...)` reads it. */
+  getSelectedFields(): TSelection;
   /** The SQL text and parameters, for logging and tests. */
   toSQL(): { sql: string; params: unknown[] };
   /** Name the statement so it can be joined or selected from as a subquery. */
@@ -1511,7 +1514,7 @@ export interface QueryResource<
    *
    * It applies the scope, filters and search exactly as `queryIds` does, and ignores sorting and
    * pagination. Nothing runs until the statement you embed it in runs. A resource with a custom
-   * `strategy.ids` throws: the statement could not match what that strategy returns.
+   * `strategy.query` or `strategy.ids` throws: the statement could not match what they return.
    */
   idsQuery: <TContextOverride extends TContext = TContext>(args: {
     request: QueryRequestInput;

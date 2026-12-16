@@ -873,9 +873,9 @@ export function createQueryEngine<
           db?: QueryEngineDb;
           execution?: ResourceQueryExecutionOptions;
         }): any => {
-          if (options.strategy?.ids) {
+          if (options.strategy?.query || options.strategy?.ids) {
             throw new Error(
-              `Resource "${String(root)}" has a custom ids strategy: idsQuery cannot match what it returns`,
+              `Resource "${String(root)}" has a custom query or ids strategy: idsQuery cannot match what it returns`,
             );
           }
           const normalizedRequest = prepareRequest(request, context, { execution });
