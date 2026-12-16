@@ -3,7 +3,8 @@ import type { ExplainReport } from "./explain.js";
 import type { QueryObserver } from "./observe.js";
 import type { Projection, RuntimeModel, VirtualField } from "./models.js";
 import type { PgColumn } from "drizzle-orm/pg-core";
-import type { SQL } from "drizzle-orm";
+import type { ColumnsSelection, SQL, SQLWrapper } from "drizzle-orm";
+import type { SubqueryWithSelection } from "drizzle-orm/pg-core";
 
 export type GenericObject = Record<string, unknown>;
 
@@ -283,6 +284,35 @@ export interface QueryIdsResponse<TId = unknown> {
    */
   pageInfo: QueryPageInfo;
 }
+
+/**
+ * The statement returned by `resource.idsQuery(...)`: `select id from <root> where <scope, filters,
+ * search>`, without order or page. Embed it rather than run it: `inArray(table.id, ids)`,
+ * `exists(...)`, `db.$with("ids").as(ids)` or `ids.as("ids")`.
+ *
+ * Its `where` is already set and holds the resource scope, so the type offers no `where`.
+ */
+export interface QueryIdsSubquery<
+  TSelection extends ColumnsSelection = { id: unknown },
+  TId = unknown,
+> extends SQLWrapper {
+  readonly _: { selectedFields: TSelection; result: Array<{ id: TId }>; config?: unknown };
+  getSQL(): SQL;
+  /** The SQL text and parameters, for logging and tests. */
+  toSQL(): { sql: string; params: unknown[] };
+  /** Name the statement so it can be joined or selected from as a subquery. */
+  as<TAlias extends string>(alias: TAlias): SubqueryWithSelection<TSelection, TAlias>;
+}
+
+/** The root table's `id` column, as `idsQuery` selects it. */
+export type QueryRootIdSelection<
+  TSchema extends QueryEngineSchema,
+  TRoot extends keyof TSchema,
+> = TSchema[TRoot] extends { _: { columns: { id: infer TColumn } } }
+  ? TColumn extends ColumnsSelection[string]
+    ? { id: TColumn }
+    : { id: SQL<unknown> }
+  : { id: SQL<unknown> };
 
 /**
  * Trusted server-side limits for one resource execution.
@@ -866,6 +896,10 @@ export interface QueryResourceUtils<
     /** A count already resolved for this request, so the page does not count again. */
     pageCount?: QueryPageCount;
   }) => Promise<QueryIdsResponse<TRow extends { id: infer TId } ? TId : unknown>>;
+  /**
+   * Build the statement selecting every ID the request matches, without order or page.
+   */
+  buildIdsQuery: (request: QueryRequest) => QueryIdsSubquery;
   scanIds: <TResult>(
     args: {
       request: QueryRequest;
@@ -1471,6 +1505,23 @@ export interface QueryResource<
     db?: QueryEngineDb;
     execution?: ResourceQueryExecutionOptions;
   }) => Promise<QueryIdsResponse<TRow extends { id: infer TId } ? TId : unknown>>;
+  /**
+   * The statement selecting the IDs this request matches, to embed in your own SQL instead of
+   * loading the IDs: `where inArray(table.id, resource.idsQuery({ request, context }))`.
+   *
+   * It applies the scope, filters and search exactly as `queryIds` does, and ignores sorting and
+   * pagination. Nothing runs until the statement you embed it in runs. A resource with a custom
+   * `strategy.ids` throws: the statement could not match what that strategy returns.
+   */
+  idsQuery: <TContextOverride extends TContext = TContext>(args: {
+    request: QueryRequestInput;
+    context?: TContextOverride;
+    db?: QueryEngineDb;
+    execution?: ResourceQueryExecutionOptions;
+  }) => QueryIdsSubquery<
+    QueryRootIdSelection<TSchema, TRoot>,
+    TRow extends { id: infer TId } ? TId : unknown
+  >;
   /**
    * Hydrate rows for a known ordered ID list.
    */

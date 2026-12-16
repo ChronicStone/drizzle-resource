@@ -1197,6 +1197,16 @@ export function createQueryResourceUtils<
     return matchingIdsQuery;
   }
 
+  // The rows a request matches, as one statement a caller can embed: no order, no page.
+  // Sort-only joins are LEFT joins and never narrow the match, so they are left out.
+  function buildIdsQuery(request: QueryRequest) {
+    const plan = buildAggregatePlan(request);
+    const select = preservesRootCardinality(plan.joins)
+      ? (database as any).select({ id: rootTable.id })
+      : (database as any).selectDistinct({ id: rootTable.id });
+    return joinRelationSteps(select.from(rootTable), config.schema, plan.joins).where(plan.where);
+  }
+
   let lookupKeys: Set<string> | undefined;
   // An AND condition on one unique key bounds the entire result, including tenant scope.
   // Case-folded text, NULL equality and to-many joins do not have that property.
@@ -2700,6 +2710,7 @@ export function createQueryResourceUtils<
     buildWhereClause,
     executeSummaryQuery,
     executeIdsQuery,
+    buildIdsQuery,
     scanIds,
     executeRowsQuery,
     executeHydratedPage,
