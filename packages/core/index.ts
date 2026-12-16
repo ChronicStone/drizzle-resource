@@ -12,6 +12,8 @@ export type {
   SummaryResult,
 } from "./src/model-types.js";
 export { createQueryEngine } from "./src/engine.js";
+export { QueryFieldAccessError } from "./src/errors.js";
+export type { QueryFieldUse } from "./src/errors.js";
 export { formatExplain } from "./src/explain.js";
 export type {
   ExplainPlanNode,

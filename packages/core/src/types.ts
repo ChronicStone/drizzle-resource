@@ -1242,10 +1242,22 @@ export interface ResourceFieldAccessRules<TField extends string = string> {
   hidden?: readonly QueryFieldRulePath<TField>[];
   filters?: { disabled?: readonly QueryFieldRulePath<TField>[] };
   sort?: { disabled?: readonly QueryFieldRulePath<TField>[] };
-  /** Only these fields may be searched (intersected with `query.search.allowed`). */
-  search?: { allowed?: readonly QueryFieldRulePath<TField>[] };
-  /** Only these fields may be faceted (intersected with `query.facets.allowed`). */
-  facets?: { allowed?: readonly QueryFieldRulePath<TField>[] };
+  /**
+   * `allowed`: only these fields may be searched (intersected with `query.search.allowed`).
+   * `disabled`: these fields may not be searched.
+   */
+  search?: {
+    allowed?: readonly QueryFieldRulePath<TField>[];
+    disabled?: readonly QueryFieldRulePath<TField>[];
+  };
+  /**
+   * `allowed`: only these fields may be faceted (intersected with `query.facets.allowed`).
+   * `disabled`: these fields may not be faceted.
+   */
+  facets?: {
+    allowed?: readonly QueryFieldRulePath<TField>[];
+    disabled?: readonly QueryFieldRulePath<TField>[];
+  };
 }
 
 /**

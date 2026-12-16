@@ -48,6 +48,8 @@ import {
 } from "./sql.js";
 import { assertRunnable, connectEngine, defaultDatabase } from "./connection.js";
 import { combineObservers } from "./observe.js";
+import { QueryFieldAccessError } from "./errors.js";
+import type { QueryFieldUse } from "./errors.js";
 import { explainCaptured } from "./explain.js";
 import type { CapturedStatement, QueryEvent, QueryObserver } from "./observe.js";
 import { createQueryFilterBuilder } from "./filters.js";
@@ -142,10 +144,12 @@ interface FieldRules {
   filtersDisabled: ReadonlySet<string>;
   sortDisabled: ReadonlySet<string>;
   searchAllowed?: ReadonlySet<string>;
+  searchDisabled: ReadonlySet<string>;
   facetsAllowed?: ReadonlySet<string>;
+  facetsDisabled: ReadonlySet<string>;
 }
 
-type FieldUse = "filter" | "sort" | "search" | "facet";
+type FieldUse = QueryFieldUse;
 
 function allowsField(rules: FieldRules, field: string, use: FieldUse) {
   if (rules.visible && !rules.visible.has(field)) return false;
@@ -156,9 +160,13 @@ function allowsField(rules: FieldRules, field: string, use: FieldUse) {
     case "sort":
       return !rules.sortDisabled.has(field);
     case "search":
-      return !rules.searchAllowed || rules.searchAllowed.has(field);
+      return (
+        (!rules.searchAllowed || rules.searchAllowed.has(field)) && !rules.searchDisabled.has(field)
+      );
     case "facet":
-      return !rules.facetsAllowed || rules.facetsAllowed.has(field);
+      return (
+        (!rules.facetsAllowed || rules.facetsAllowed.has(field)) && !rules.facetsDisabled.has(field)
+      );
   }
 }
 
@@ -175,7 +183,9 @@ function combineRules(rules: FieldRules[]): FieldRules {
     filtersDisabled: new Set([...left.filtersDisabled, ...right.filtersDisabled]),
     sortDisabled: new Set([...left.sortDisabled, ...right.sortDisabled]),
     searchAllowed: intersect(left.searchAllowed, right.searchAllowed),
+    searchDisabled: new Set([...left.searchDisabled, ...right.searchDisabled]),
     facetsAllowed: intersect(left.facetsAllowed, right.facetsAllowed),
+    facetsDisabled: new Set([...left.facetsDisabled, ...right.facetsDisabled]),
   }));
 }
 
@@ -218,7 +228,13 @@ function accessRules(
     ),
     sortDisabled: new Set(fieldList(rules.sort?.disabled, `${location}.sort.disabled`, known)),
     searchAllowed: optional(rules.search?.allowed, "search.allowed"),
+    searchDisabled: new Set(
+      fieldList(rules.search?.disabled, `${location}.search.disabled`, known),
+    ),
     facetsAllowed: optional(rules.facets?.allowed, "facets.allowed"),
+    facetsDisabled: new Set(
+      fieldList(rules.facets?.disabled, `${location}.facets.disabled`, known),
+    ),
   };
 }
 
@@ -226,6 +242,8 @@ const noRules: FieldRules = {
   hidden: new Set(),
   filtersDisabled: new Set(),
   sortDisabled: new Set(),
+  searchDisabled: new Set(),
+  facetsDisabled: new Set(),
 };
 
 /** Built-in < engine `defaults` < resource `query`, section by section. */
@@ -1796,9 +1814,7 @@ export function createQueryEngine<
       ) {
         const name = String(root);
         for (const { key } of sorting) {
-          if (!allowsField(rules, key, "sort")) {
-            throw new Error(`Sorting field "${key}" is not allowed for resource "${name}"`);
-          }
+          if (!allowsField(rules, key, "sort")) throw new QueryFieldAccessError(name, key, "sort");
         }
         const stack: QueryFilterNode[] = [...request.filters];
         while (stack.length > 0) {
@@ -1806,17 +1822,17 @@ export function createQueryEngine<
           if (node.type === "group") {
             stack.push(...node.children);
           } else if (!allowsField(rules, node.key, "filter")) {
-            throw new Error(`Filter field "${node.key}" is not allowed for resource "${name}"`);
+            throw new QueryFieldAccessError(name, node.key, "filter");
           }
         }
         for (const field of request.search.fields) {
           if (!allowsField(rules, field, "search")) {
-            throw new Error(`Search field "${field}" is not allowed for resource "${name}"`);
+            throw new QueryFieldAccessError(name, field, "search");
           }
         }
         for (const facet of facets) {
           if (!allowsField(rules, facet.key, "facet")) {
-            throw new Error(`Facet field "${facet.key}" is not allowed for resource "${name}"`);
+            throw new QueryFieldAccessError(name, facet.key, "facet");
           }
         }
       }

@@ -3,7 +3,13 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { PgDialect, index, integer, pgTable, text, uuid } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vite-plus/test";
 
-import { createQueryEngine, defineModel, extendView, virtual } from "../index.js";
+import {
+  QueryFieldAccessError,
+  createQueryEngine,
+  defineModel,
+  extendView,
+  virtual,
+} from "../index.js";
 import type { QueryRequest } from "../index.js";
 
 const people = pgTable(
@@ -427,6 +433,33 @@ describe("view queryable and query.access", () => {
     expect(() =>
       capture({ views: { bad: { select: { id: true }, queryable: { hidden: ["pe"] } } } }),
     ).toThrow('Unknown field "pe" in view "bad" queryable.hidden');
+  });
+
+  it("throws a typed QueryFieldAccessError, and applies search and facet disabled lists", async () => {
+    const { resource } = capture({
+      views,
+      query: {
+        facets: { allowed: ["name", "nickname"] },
+        access: () => ({ search: { disabled: ["nickname"] }, facets: { disabled: ["nickname"] } }),
+      },
+    });
+    const error = await resource
+      .query({ request: { search: { value: "x", fields: ["nickname"] } }, context: {} })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(QueryFieldAccessError);
+    expect(error).toMatchObject({
+      code: "E_QUERY_FIELD_NOT_ALLOWED",
+      resource: "people",
+      field: "nickname",
+      use: "search",
+    });
+    await expect(
+      resource.query({ request: { facets: [{ key: "nickname" }] }, context: {} }),
+    ).rejects.toThrow('Facet field "nickname" is not allowed for resource "people"');
+    await resource.query({
+      request: { filters: [{ type: "condition", key: "nickname", operator: "is", value: "x" }] },
+      context: {},
+    });
   });
 
   it("rejects unknown fields in a static queryable at startup", () => {
