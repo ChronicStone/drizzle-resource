@@ -260,7 +260,15 @@ export interface QueryRequest {
  */
 export type QueryFiltersInput<TField extends string = string> =
   | QueryFilterNode<TField>[]
-  | ((filters: QueryFilterBuilder<TField>) => QueryFilterInput<TField>);
+  | QueryFiltersBuild<TField>;
+
+/**
+ * The builder form of {@link QueryFiltersInput}, declared as a method so requests stay covariant
+ * in `TField`: a helper typed `QueryRequestInput<"status" | "id">` passes to the resource.
+ */
+type QueryFiltersBuild<TField extends string> = {
+  build(filters: QueryFilterBuilder<TField>): QueryFilterInput<TField>;
+}["build"];
 
 /**
  * Request payload accepted by resource query methods. Every key is optional: an omitted key falls
@@ -866,79 +874,81 @@ export interface FieldRegistryEntry {
   sortable: boolean;
 }
 
+// Members are method signatures on purpose: they make a request built for a subset of a resource's
+// fields (`QueryRequestInput<"status" | "id">`) assignable to the resource's own request type.
 export interface QueryFilterBuilder<TField extends string> {
   /**
    * Reuse an existing condition object as-is.
    */
-  condition: (condition: QueryFilterCondition<TField>) => QueryFilterCondition<TField>;
+  condition(condition: QueryFilterCondition<TField>): QueryFilterCondition<TField>;
   /**
    * Combine nodes with `and`.
    */
-  and: (children: QueryFilterNode<TField>[]) => QueryFilterGroup<TField>;
+  and(children: QueryFilterNode<TField>[]): QueryFilterGroup<TField>;
   /**
    * Combine nodes with `or`.
    */
-  or: (children: QueryFilterNode<TField>[]) => QueryFilterGroup<TField>;
+  or(children: QueryFilterNode<TField>[]): QueryFilterGroup<TField>;
   /**
    * Compile a case-insensitive substring match.
    */
-  contains: (key: TField, value: unknown) => QueryFilterCondition<TField>;
+  contains(key: TField, value: unknown): QueryFilterCondition<TField>;
   /**
    * Compile an equality comparison.
    */
-  is: (key: TField, value: unknown) => QueryFilterCondition<TField>;
+  is(key: TField, value: unknown): QueryFilterCondition<TField>;
   /**
    * Compile an `IN (...)` style comparison.
    */
-  isAnyOf: (key: TField, value: unknown) => QueryFilterCondition<TField>;
+  isAnyOf(key: TField, value: unknown): QueryFilterCondition<TField>;
   /**
    * Compile a non-equality comparison.
    */
-  isNot: (key: TField, value: unknown) => QueryFilterCondition<TField>;
+  isNot(key: TField, value: unknown): QueryFilterCondition<TField>;
   /**
    * Match rows where the field is empty: null, `''`, an empty array, or no related row.
    */
-  isEmpty: (key: TField) => QueryFilterCondition<TField>;
+  isEmpty(key: TField): QueryFilterCondition<TField>;
   /**
    * Match rows where the field holds a value.
    */
-  isNotEmpty: (key: TField) => QueryFilterCondition<TField>;
+  isNotEmpty(key: TField): QueryFilterCondition<TField>;
   /**
    * Compile a strict greater-than comparison.
    */
-  gt: (key: TField, value: unknown) => QueryFilterCondition<TField>;
+  gt(key: TField, value: unknown): QueryFilterCondition<TField>;
   /**
    * Compile a greater-than-or-equal comparison.
    */
-  gte: (key: TField, value: unknown) => QueryFilterCondition<TField>;
+  gte(key: TField, value: unknown): QueryFilterCondition<TField>;
   /**
    * Compile a strict less-than comparison.
    */
-  lt: (key: TField, value: unknown) => QueryFilterCondition<TField>;
+  lt(key: TField, value: unknown): QueryFilterCondition<TField>;
   /**
    * Compile a less-than-or-equal comparison.
    */
-  lte: (key: TField, value: unknown) => QueryFilterCondition<TField>;
+  lte(key: TField, value: unknown): QueryFilterCondition<TField>;
   /**
    * Compile an inclusive range comparison.
    *
    * Example: `filters.between('createdAt', { from: '2026-01-01', to: '2026-01-31' })`
    */
-  between: (
+  between(
     key: TField,
     value: {
       from?: unknown;
       to?: unknown;
     },
-  ) => QueryFilterCondition<TField>;
+  ): QueryFilterCondition<TField>;
   /**
    * Semantic alias of `lt`, useful for temporal fields.
    */
-  before: (key: TField, value: unknown) => QueryFilterCondition<TField>;
+  before(key: TField, value: unknown): QueryFilterCondition<TField>;
   /**
    * Semantic alias of `gt`, useful for temporal fields.
    */
-  after: (key: TField, value: unknown) => QueryFilterCondition<TField>;
+  after(key: TField, value: unknown): QueryFilterCondition<TField>;
 }
 
 /**
@@ -1224,15 +1234,40 @@ export interface QueryEngineDefaultsConfig {
  * Narrows what a request may filter, sort, search and facet on. Never widens the resource's own
  * `query` settings: every rule only removes fields.
  */
+/** Every relation path above a field: `"customer.group.name"` gives `"customer" | "customer.group"`. */
+export type QueryFieldRelationPath<TField extends string> =
+  TField extends `${infer THead}.${infer TRest}`
+    ? THead | `${THead}.${QueryFieldRelationPath<TRest>}`
+    : never;
+
+/** A field, or a relation path standing for every field under it. */
+export type QueryFieldRulePath<TField extends string> = TField | QueryFieldRelationPath<TField>;
+
+/**
+ * Field rules. Each list takes field paths or relation paths: `hidden: ["customer"]` hides every
+ * field under `customer`.
+ */
 export interface ResourceFieldAccessRules<TField extends string = string> {
   /** Fields that cannot be filtered, sorted, searched or faceted. */
-  hidden?: readonly TField[];
-  filters?: { disabled?: readonly TField[] };
-  sort?: { disabled?: readonly TField[] };
-  /** Only these fields may be searched (intersected with `query.search.allowed`). */
-  search?: { allowed?: readonly TField[] };
-  /** Only these fields may be faceted (intersected with `query.facets.allowed`). */
-  facets?: { allowed?: readonly TField[] };
+  hidden?: readonly QueryFieldRulePath<TField>[];
+  filters?: { disabled?: readonly QueryFieldRulePath<TField>[] };
+  sort?: { disabled?: readonly QueryFieldRulePath<TField>[] };
+  /**
+   * `allowed`: only these fields may be searched (intersected with `query.search.allowed`).
+   * `disabled`: these fields may not be searched.
+   */
+  search?: {
+    allowed?: readonly QueryFieldRulePath<TField>[];
+    disabled?: readonly QueryFieldRulePath<TField>[];
+  };
+  /**
+   * `allowed`: only these fields may be faceted (intersected with `query.facets.allowed`).
+   * `disabled`: these fields may not be faceted.
+   */
+  facets?: {
+    allowed?: readonly QueryFieldRulePath<TField>[];
+    disabled?: readonly QueryFieldRulePath<TField>[];
+  };
 }
 
 /**
@@ -1247,8 +1282,8 @@ export type ResourceViewQueryable<TField extends string = string> =
   | "selected"
   | {
       from: "selected";
-      include?: readonly TField[];
-      exclude?: readonly TField[];
+      include?: readonly QueryFieldRulePath<TField>[];
+      exclude?: readonly QueryFieldRulePath<TField>[];
     }
   | ResourceFieldAccessRules<TField>;
 

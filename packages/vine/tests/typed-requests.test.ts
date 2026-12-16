@@ -11,6 +11,7 @@ import type {
   QueryRequestSchemaField,
   QueryRequestVineInput,
   QueryRequestVineOutput,
+  QueryRequestVineSchema,
   QueryRequestVineSchemaOutput,
 } from "../index.js";
 
@@ -84,6 +85,14 @@ describe("requestSchema typed against the resource fields", () => {
       QueryRequestVineInput<OrderField>
     >();
     expectTypeOf<{ search: string }>().toExtend<QueryRequestVineInput<OrderField>>();
+    // A generic client sends string keys: the input widens, the output stays typed.
+    const loose: QueryRequestVineSchema<OrderField, string> = requestSchema(resource);
+    expectTypeOf<QueryRequestVineSchemaOutput<typeof loose>>().toEqualTypeOf<
+      QueryRequestVineOutput<OrderField>
+    >();
+    expectTypeOf<{ sorting: [{ key: string; dir: "asc" }] }>().toExtend<
+      QueryRequestVineInput<string>
+    >();
     expectTypeOf<{ search: { value: string } }>().toExtend<QueryRequestVineInput<OrderField>>();
 
     // Type-level only: every request-taking method accepts the validated request without a cast.
@@ -236,9 +245,9 @@ describe("requestSchema pagination and search follow the engine's request normal
     expect(await accepts(resource, { pagination: { cursor: "x".repeat(5000) } })).toBe(false);
   });
 
-  it("accepts a bare string search and fills the default search fields", async () => {
-    const fields = [...resource.queryConfig.search.defaults];
-    expect(fields.length).toBeGreaterThan(0);
+  it("accepts a bare string search and leaves the fields to the engine", async () => {
+    // The engine fills the defaults the caller's `query.access` leaves; the schema can't know them.
+    const fields: string[] = [];
     const parsed = await parseRequest(resource, { search: "ada" });
     expect(parsed.search).toEqual({ value: "ada", fields });
     expect((await parseRequest(resource, { search: { value: "ada" } })).search).toEqual({

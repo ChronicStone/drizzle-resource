@@ -3,7 +3,13 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { PgDialect, index, integer, pgTable, text, uuid } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vite-plus/test";
 
-import { createQueryEngine, defineModel, extendView, virtual } from "../index.js";
+import {
+  QueryFieldAccessError,
+  createQueryEngine,
+  defineModel,
+  extendView,
+  virtual,
+} from "../index.js";
 import type { QueryRequest } from "../index.js";
 
 const people = pgTable(
@@ -350,6 +356,21 @@ describe("view queryable and query.access", () => {
     ).rejects.toThrow('Facet field "nickname" is not allowed for resource "people"');
   });
 
+  it("searches the defaults access leaves when the request names no fields", async () => {
+    const { resource, last } = capture({
+      query: {
+        search: { allowed: ["name", "nickname"] },
+        access: () => ({ hidden: ["nickname"] }),
+      },
+    });
+    // A validated request carries `fields: []`: it must not reach the hidden default.
+    await resource.query({ request: { search: { value: "x", fields: [] } } });
+    expect(last().search.fields).toEqual(["name"]);
+    await expect(
+      resource.query({ request: { search: { value: "x", fields: ["nickname"] } } }),
+    ).rejects.toThrow('Search field "nickname" is not allowed for resource "people"');
+  });
+
   it("intersects access(context) with the view, on every method", async () => {
     const { resource } = capture({
       views,
@@ -406,6 +427,54 @@ describe("view queryable and query.access", () => {
     });
     await resource.query({ view: "client", context: { orgId: "o1" } });
     expect(JSON.stringify(last().filters)).toContain('"orgId"');
+  });
+
+  it("lets a relation path stand for every field under it", async () => {
+    const { resource } = capture({
+      views,
+      query: {
+        access: (context: { role?: string }) =>
+          context.role === "admin" ? undefined : { hidden: ["pets"] },
+      },
+    });
+    const byPet = {
+      filters: [{ type: "condition", key: "pets.label", operator: "is", value: "Rex" }],
+    } as const;
+    await resource.query({ request: byPet, context: { role: "admin" } });
+    await expect(resource.query({ request: byPet, context: {} })).rejects.toThrow(
+      'Filter field "pets.label" is not allowed for resource "people"',
+    );
+    await resource.query({ request: { sorting: [{ key: "name", dir: "asc" }] }, context: {} });
+    expect(() =>
+      capture({ views: { bad: { select: { id: true }, queryable: { hidden: ["pe"] } } } }),
+    ).toThrow('Unknown field "pe" in view "bad" queryable.hidden');
+  });
+
+  it("throws a typed QueryFieldAccessError, and applies search and facet disabled lists", async () => {
+    const { resource } = capture({
+      views,
+      query: {
+        facets: { allowed: ["name", "nickname"] },
+        access: () => ({ search: { disabled: ["nickname"] }, facets: { disabled: ["nickname"] } }),
+      },
+    });
+    const error = await resource
+      .query({ request: { search: { value: "x", fields: ["nickname"] } }, context: {} })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(QueryFieldAccessError);
+    expect(error).toMatchObject({
+      code: "E_QUERY_FIELD_NOT_ALLOWED",
+      resource: "people",
+      field: "nickname",
+      use: "search",
+    });
+    await expect(
+      resource.query({ request: { facets: [{ key: "nickname" }] }, context: {} }),
+    ).rejects.toThrow('Facet field "nickname" is not allowed for resource "people"');
+    await resource.query({
+      request: { filters: [{ type: "condition", key: "nickname", operator: "is", value: "x" }] },
+      context: {},
+    });
   });
 
   it("rejects unknown fields in a static queryable at startup", () => {

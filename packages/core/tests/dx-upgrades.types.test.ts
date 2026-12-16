@@ -17,6 +17,7 @@ import { createQueryEngine, defineModel, extendView, virtual } from "../index.js
 import type {
   AnyQueryResource,
   AnyResource,
+  QueryFieldRulePath,
   QueryRequestInput,
   QueryScanIdsBatch,
 } from "../index.js";
@@ -89,6 +90,22 @@ const resource = engine.defineResource("accounts", {
 
 type Field = typeof resource.$infer.request extends QueryRequestInput<infer F> ? F : never;
 
+describe("relation paths in field rules", () => {
+  it("accepts a relation path and rejects an unknown one", () => {
+    expectTypeOf<"entries">().toExtend<QueryFieldRulePath<Field>>();
+    expectTypeOf<"entriez">().not.toExtend<QueryFieldRulePath<Field>>();
+    engine.defineResource("accounts", {
+      relations: { entries: true },
+      query: { access: () => ({ hidden: ["entries"], sort: { disabled: ["entries.label"] } }) },
+    });
+    engine.defineResource("accounts", {
+      relations: { entries: true },
+      // @ts-expect-error unknown relation path
+      query: { access: () => ({ hidden: ["entriez"] }) },
+    });
+  });
+});
+
 describe("typed requests", () => {
   it("types the request against the public field paths, virtuals in and private columns out", () => {
     expectTypeOf<"name">().toExtend<Field>();
@@ -96,6 +113,18 @@ describe("typed requests", () => {
     expectTypeOf<"entries.label">().toExtend<Field>();
     expectTypeOf<"secret">().not.toExtend<Field>();
     expectTypeOf<"missing">().not.toExtend<Field>();
+  });
+
+  it("accepts a request built for a subset of the fields, and rejects an unknown field", () => {
+    const subset: QueryRequestInput<"name" | "upperName"> = {
+      filters: (f) => f.is("name", "Ada"),
+      sorting: [{ key: "upperName", dir: "desc" }],
+    };
+    expectTypeOf(subset).toExtend<typeof resource.$infer.request>();
+    void (() => resource.query({ request: subset }));
+    const wrong: QueryRequestInput<"name" | "missing"> = {};
+    // @ts-expect-error a field the resource does not have
+    void (() => resource.query({ request: wrong }));
   });
 
   it("accepts partial requests, a string search and a filter function", () => {
