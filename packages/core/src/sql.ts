@@ -35,6 +35,7 @@ import type {
   QueryFilterGroup,
   QueryFilterInput,
   QueryFilterNode,
+  QueryIdsSubquery,
   QueryRelationsConfig,
   QueryRelationsSubset,
   QueryRequest,
@@ -1195,6 +1196,28 @@ export function createQueryResourceUtils<
 
     matchingIdsQuery = applyOuterJoins(matchingIdsQuery, request).where(whereClause);
     return matchingIdsQuery;
+  }
+
+  // The rows a request matches, as one statement a caller can embed: no order, no page.
+  // Sort-only joins are LEFT joins and never narrow the match, so they are left out.
+  function buildIdsQuery(request: QueryRequest): QueryIdsSubquery {
+    const plan = buildAggregatePlan(request);
+    const select = preservesRootCardinality(plan.joins)
+      ? (database as any).select({ id: rootTable.id })
+      : (database as any).selectDistinct({ id: rootTable.id });
+    const query = joinRelationSteps(select.from(rootTable), config.schema, plan.joins).where(
+      plan.where,
+    );
+    // Only what embedding needs: the builder's `where`, joins, limits and live config would let
+    // a caller replace the scope, so they stay out of reach. Fields are handed out as copies.
+    const selectedFields = () => Object.freeze({ ...query.getSelectedFields() });
+    return Object.freeze({
+      _: Object.freeze({ selectedFields: selectedFields() }),
+      getSQL: () => query.getSQL(),
+      getSelectedFields: selectedFields,
+      toSQL: () => query.toSQL(),
+      as: (alias: string) => query.as(alias),
+    }) as unknown as QueryIdsSubquery; // `_.result` is type information only
   }
 
   let lookupKeys: Set<string> | undefined;
@@ -2700,6 +2723,7 @@ export function createQueryResourceUtils<
     buildWhereClause,
     executeSummaryQuery,
     executeIdsQuery,
+    buildIdsQuery,
     scanIds,
     executeRowsQuery,
     executeHydratedPage,

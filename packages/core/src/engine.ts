@@ -862,6 +862,29 @@ export function createQueryEngine<
           });
           return executeIds(normalizedRequest, context, utils);
         },
+        idsQuery: ({
+          request,
+          context,
+          db,
+          execution,
+        }: {
+          request: QueryRequestInput;
+          context?: any;
+          db?: QueryEngineDb;
+          execution?: ResourceQueryExecutionOptions;
+        }): any => {
+          if (options.strategy?.query || options.strategy?.ids) {
+            throw new Error(
+              `Resource "${String(root)}" has a custom query or ids strategy: idsQuery cannot match what it returns`,
+            );
+          }
+          const normalizedRequest = prepareRequest(request, context, { execution });
+          const utils = createQueryResourceUtils(config, {
+            resource: trustedResource,
+            db,
+          });
+          return utils.buildIdsQuery(normalizedRequest);
+        },
         queryRows: async ({
           request,
           ids,

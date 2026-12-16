@@ -55,6 +55,8 @@ export type {
   QueryCursorPagination,
   QueryFieldPath,
   QueryIdsResponse,
+  QueryIdsSubquery,
+  QueryRootIdSelection,
   QueryFacetOption,
   QueryFacetRequest,
   QueryFacetResult,
