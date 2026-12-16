@@ -1,5 +1,12 @@
 # @drizzle-resource/nestjs
 
+## 0.1.3
+
+### Patch Changes
+
+- Updated dependencies [[`1bc13e3`](https://github.com/ChronicStone/drizzle-resource/commit/1bc13e3d26cfb59acc0aef29a924f5e95c512a88), [`3af8246`](https://github.com/ChronicStone/drizzle-resource/commit/3af82467ddde6282ebee2b150916ffb3f6e35e4e), [`3af8246`](https://github.com/ChronicStone/drizzle-resource/commit/3af82467ddde6282ebee2b150916ffb3f6e35e4e)]:
+  - @drizzle-resource/core@3.0.0
+
 ## 0.1.2
 
 ### Patch Changes
