@@ -1,5 +1,12 @@
 # @drizzle-resource/vine
 
+## 1.2.3
+
+### Patch Changes
+
+- Updated dependencies [[`98f0990`](https://github.com/ChronicStone/drizzle-resource/commit/98f09908dbb3706ad139b7949d4b7388a067b247)]:
+  - @drizzle-resource/core@2.2.0
+
 ## 1.2.2
 
 ### Patch Changes
