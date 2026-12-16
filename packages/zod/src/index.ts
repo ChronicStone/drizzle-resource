@@ -419,7 +419,7 @@ export function requestSchema(resource: any, override?: QueryRequestSchemaOverri
 
   const pageSize = z.number().int().positive().max(contract.limits.maxPageSize);
   const offsetPagination = z.strictObject({
-    mode: z.literal("offset").default("offset"),
+    mode: z.literal("offset"),
     pageIndex: (Number.isFinite(contract.limits.maxPageIndex)
       ? z.number().int().positive().max(contract.limits.maxPageIndex)
       : z.number().int().positive()
@@ -437,6 +437,20 @@ export function requestSchema(resource: any, override?: QueryRequestSchemaOverri
       .enum(["none", "exact", "capped", "estimated"])
       .default(defaultMode === "cursor" ? defaultCount : "none"),
   });
+  // Same rule as the engine: an explicit mode wins, then `pageIndex` or `cursor` say which
+  // pagination is meant, otherwise the default mode applies. Mixed keys fail the strict schemas.
+  const inferPaginationMode = (input: unknown) => {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return input;
+    const record = input as Record<string, unknown>;
+    if (record.mode !== undefined) return input;
+    const mode =
+      record.pageIndex !== undefined
+        ? "offset"
+        : record.cursor !== undefined
+          ? "cursor"
+          : defaultMode;
+    return { ...record, mode };
+  };
   const paginationDefault =
     defaultMode === "cursor"
       ? { mode: "cursor" as const, cursor: null, pageSize: defaultPageSize, count: defaultCount }
@@ -449,7 +463,7 @@ export function requestSchema(resource: any, override?: QueryRequestSchemaOverri
 
   return z.strictObject({
     pagination: z
-      .union([offsetPagination, cursorPagination])
+      .preprocess(inferPaginationMode, z.union([offsetPagination, cursorPagination]))
       .refine(
         (pagination) => contract.pagination.has(pagination.mode),
         "Pagination mode is not allowed",
@@ -473,13 +487,16 @@ export function requestSchema(resource: any, override?: QueryRequestSchemaOverri
       )
       .default([]),
     search: z
-      .object({
-        value: z.string().default(""),
-        fields: z
-          .array(allowedString(contract.search, "Search field"))
-          .transform((value) => (value.length > 0 ? value : defaultSearchFields))
-          .default(defaultSearchFields),
-      })
+      .preprocess(
+        (input) => (typeof input === "string" ? { value: input } : input),
+        z.object({
+          value: z.string().default(""),
+          fields: z
+            .array(allowedString(contract.search, "Search field"))
+            .transform((value) => (value.length > 0 ? value : defaultSearchFields))
+            .default(defaultSearchFields),
+        }),
+      )
       .default({ value: "", fields: defaultSearchFields }),
     facets: z
       .array(

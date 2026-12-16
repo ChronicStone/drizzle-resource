@@ -144,6 +144,107 @@ describe("requestSchema typed against the resource fields", () => {
   });
 });
 
+const parseRequest = (target: any, input: unknown) => v.parse(requestSchema(target), input);
+const accepts = (target: any, input: unknown) => v.safeParse(requestSchema(target), input).success;
+describe("requestSchema pagination and search follow the engine's request normalization", () => {
+  // Both modes allowed, cursor by default.
+  const cursorFirst = engine.defineResource("orders", {
+    query: { defaults: { pagination: { mode: "cursor", pageSize: 30 } } },
+  });
+  // Only cursor allowed.
+  const cursorOnly = engine.defineResource("orders", {
+    query: {
+      pagination: { modes: ["cursor"] },
+      defaults: { pagination: { mode: "cursor", pageSize: 30 } },
+    },
+  });
+
+  it("reads a partial pagination without a mode as the default mode", () => {
+    for (const target of [cursorFirst, cursorOnly]) {
+      expect(parseRequest(target, { pagination: { pageSize: 10 } }).pagination).toEqual({
+        mode: "cursor",
+        cursor: null,
+        pageSize: 10,
+        count: "none",
+      });
+    }
+    expect(parseRequest(resource, { pagination: { pageSize: 5 } }).pagination).toEqual({
+      mode: "offset",
+      pageIndex: 1,
+      pageSize: 5,
+      count: "exact",
+    });
+  });
+
+  it("infers cursor mode from a cursor key", () => {
+    expect(parseRequest(resource, { pagination: { cursor: "tok" } }).pagination).toEqual({
+      mode: "cursor",
+      cursor: "tok",
+      pageSize: 10,
+      count: "none",
+    });
+    expect(
+      parseRequest(resource, { pagination: { cursor: "abc", pageSize: 10 } }).pagination,
+    ).toEqual({ mode: "cursor", cursor: "abc", pageSize: 10, count: "none" });
+    expect(parseRequest(cursorOnly, { pagination: { cursor: "tok" } }).pagination).toEqual({
+      mode: "cursor",
+      cursor: "tok",
+      pageSize: 30,
+      count: "none",
+    });
+  });
+
+  it("infers offset mode from a pageIndex key, whatever the default mode", () => {
+    expect(parseRequest(cursorFirst, { pagination: { pageIndex: 2 } }).pagination).toEqual({
+      mode: "offset",
+      pageIndex: 2,
+      pageSize: 30,
+      count: "exact",
+    });
+    expect(accepts(cursorOnly, { pagination: { pageIndex: 2 } })).toBe(false);
+  });
+
+  it("keeps an explicit mode and rejects keys that do not belong to it", () => {
+    expect(parseRequest(cursorFirst, { pagination: { mode: "offset" } }).pagination.mode).toBe(
+      "offset",
+    );
+    expect(accepts(resource, { pagination: { mode: "offset", cursor: "tok" } })).toBe(false);
+    expect(accepts(resource, { pagination: { mode: "cursor", pageIndex: 2 } })).toBe(false);
+    expect(accepts(cursorOnly, { pagination: { mode: "offset" } })).toBe(false);
+  });
+
+  it("rejects a cursor mixed with a pageIndex when no mode is given", () => {
+    expect(accepts(resource, { pagination: { cursor: "tok", pageIndex: 2 } })).toBe(false);
+    expect(accepts(cursorFirst, { pagination: { cursor: "tok", pageIndex: 2 } })).toBe(false);
+  });
+
+  it("still enforces strict keys and limits on inferred pagination", () => {
+    expect(accepts(resource, { pagination: { pageSize: 10, extra: 1 } })).toBe(false);
+    expect(accepts(resource, { pagination: { cursor: "tok", extra: 1 } })).toBe(false);
+    expect(accepts(resource, { pagination: { pageSize: 1000 } })).toBe(false);
+    expect(accepts(resource, { pagination: { cursor: "x".repeat(5000) } })).toBe(false);
+  });
+
+  it("accepts a bare string search and fills the default search fields", () => {
+    const fields = [...resource.queryConfig.search.defaults];
+    expect(fields.length).toBeGreaterThan(0);
+    const parsed = parseRequest(resource, { search: "ada" });
+    expect(parsed.search).toEqual({ value: "ada", fields });
+    expectTypeOf(v.parse(requestSchema(resource), { search: "ada" }).search).toEqualTypeOf<{
+      value: string;
+      fields: OrderField[];
+    }>();
+    expect(parseRequest(resource, { search: { value: "ada" } }).search).toEqual({
+      value: "ada",
+      fields,
+    });
+    expect(
+      parseRequest(resource, { search: { value: "ada", fields: ["reference"] } }).search,
+    ).toEqual({ value: "ada", fields: ["reference"] });
+    expect(accepts(resource, { search: 5 })).toBe(false);
+  });
+});
+
 describe("responseSchema with a default view", () => {
   it("validates rows against the default query view", () => {
     const response = responseSchema(resource);

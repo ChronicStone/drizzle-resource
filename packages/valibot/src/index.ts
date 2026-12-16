@@ -438,7 +438,7 @@ export function requestSchema(
     v.maxValue(contract.limits.maxPageSize),
   );
   const offsetPagination = v.strictObject({
-    mode: v.optional(v.literal("offset"), "offset"),
+    mode: v.literal("offset"),
     pageIndex: v.optional(
       Number.isFinite(contract.limits.maxPageIndex)
         ? v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(contract.limits.maxPageIndex))
@@ -463,6 +463,20 @@ export function requestSchema(
       defaultMode === "cursor" ? defaultCount : "none",
     ),
   });
+  // Same rule as the engine: an explicit mode wins, then `pageIndex` or `cursor` say which
+  // pagination is meant, otherwise the default mode applies. Mixed keys fail the strict schemas.
+  const inferPaginationMode = (input: unknown) => {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) return input;
+    const record = input as Record<string, unknown>;
+    if (record.mode !== undefined) return input;
+    const mode =
+      record.pageIndex !== undefined
+        ? "offset"
+        : record.cursor !== undefined
+          ? "cursor"
+          : defaultMode;
+    return { ...record, mode };
+  };
   const paginationDefault =
     defaultMode === "cursor"
       ? { mode: "cursor" as const, cursor: null, pageSize: defaultPageSize, count: defaultCount }
@@ -477,6 +491,8 @@ export function requestSchema(
   return v.strictObject({
     pagination: v.optional(
       v.pipe(
+        v.unknown(),
+        v.transform(inferPaginationMode),
         v.union([offsetPagination, cursorPagination]),
         v.check(
           (pagination) => contract.pagination.has(pagination.mode),
@@ -509,16 +525,20 @@ export function requestSchema(
       [],
     ),
     search: v.optional(
-      v.strictObject({
-        value: v.optional(v.string(), ""),
-        fields: v.optional(
-          v.pipe(
-            v.array(allowedString(contract.search, "Search field")),
-            v.transform((value) => (value.length > 0 ? value : defaultSearchFields)),
+      v.pipe(
+        v.unknown(),
+        v.transform((input) => (typeof input === "string" ? { value: input } : input)),
+        v.strictObject({
+          value: v.optional(v.string(), ""),
+          fields: v.optional(
+            v.pipe(
+              v.array(allowedString(contract.search, "Search field")),
+              v.transform((value) => (value.length > 0 ? value : defaultSearchFields)),
+            ),
+            defaultSearchFields,
           ),
-          defaultSearchFields,
-        ),
-      }),
+        }),
+      ),
       { value: "", fields: defaultSearchFields },
     ),
     facets: v.optional(
