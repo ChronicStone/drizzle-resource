@@ -408,6 +408,27 @@ describe("view queryable and query.access", () => {
     expect(JSON.stringify(last().filters)).toContain('"orgId"');
   });
 
+  it("lets a relation path stand for every field under it", async () => {
+    const { resource } = capture({
+      views,
+      query: {
+        access: (context: { role?: string }) =>
+          context.role === "admin" ? undefined : { hidden: ["pets"] },
+      },
+    });
+    const byPet = {
+      filters: [{ type: "condition", key: "pets.label", operator: "is", value: "Rex" }],
+    } as const;
+    await resource.query({ request: byPet, context: { role: "admin" } });
+    await expect(resource.query({ request: byPet, context: {} })).rejects.toThrow(
+      'Filter field "pets.label" is not allowed for resource "people"',
+    );
+    await resource.query({ request: { sorting: [{ key: "name", dir: "asc" }] }, context: {} });
+    expect(() =>
+      capture({ views: { bad: { select: { id: true }, queryable: { hidden: ["pe"] } } } }),
+    ).toThrow('Unknown field "pe" in view "bad" queryable.hidden');
+  });
+
   it("rejects unknown fields in a static queryable at startup", () => {
     expect(() =>
       capture({ views: { bad: { select: { id: true }, queryable: { hidden: ["missing"] } } } }),

@@ -17,6 +17,7 @@ import { createQueryEngine, defineModel, extendView, virtual } from "../index.js
 import type {
   AnyQueryResource,
   AnyResource,
+  QueryFieldRulePath,
   QueryRequestInput,
   QueryScanIdsBatch,
 } from "../index.js";
@@ -88,6 +89,22 @@ const resource = engine.defineResource("accounts", {
 });
 
 type Field = typeof resource.$infer.request extends QueryRequestInput<infer F> ? F : never;
+
+describe("relation paths in field rules", () => {
+  it("accepts a relation path and rejects an unknown one", () => {
+    expectTypeOf<"entries">().toExtend<QueryFieldRulePath<Field>>();
+    expectTypeOf<"entriez">().not.toExtend<QueryFieldRulePath<Field>>();
+    engine.defineResource("accounts", {
+      relations: { entries: true },
+      query: { access: () => ({ hidden: ["entries"], sort: { disabled: ["entries.label"] } }) },
+    });
+    engine.defineResource("accounts", {
+      relations: { entries: true },
+      // @ts-expect-error unknown relation path
+      query: { access: () => ({ hidden: ["entriez"] }) },
+    });
+  });
+});
 
 describe("typed requests", () => {
   it("types the request against the public field paths, virtuals in and private columns out", () => {

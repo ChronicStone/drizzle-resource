@@ -119,6 +119,8 @@ export type {
   QueryTextFieldPath,
   QueryWith,
   ResourceFieldAccessRules,
+  QueryFieldRelationPath,
+  QueryFieldRulePath,
   ResourceQueryAccess,
   ResourceViewQueryable,
 } from "./src/types.js";

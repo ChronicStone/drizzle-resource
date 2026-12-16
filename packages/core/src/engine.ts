@@ -179,15 +179,26 @@ function combineRules(rules: FieldRules[]): FieldRules {
   }));
 }
 
+/**
+ * The field paths a rule list names. A relation path (`customer`, `customer.group`) stands for
+ * every known field under it, so `hidden: ["customer"]` hides `customer.name`, `customer.orgId`…
+ */
 function fieldList(value: unknown, location: string, known: ReadonlySet<string>): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw new Error(`${location} must be an array of field paths`);
+  const fields: string[] = [];
   for (const field of value) {
-    if (typeof field !== "string" || !known.has(field)) {
-      throw new Error(`Unknown field "${String(field)}" in ${location}`);
+    if (typeof field === "string" && known.has(field)) {
+      fields.push(field);
+      continue;
     }
+    const prefix = `${String(field)}.`;
+    const nested =
+      typeof field === "string" ? [...known].filter((path) => path.startsWith(prefix)) : [];
+    if (nested.length === 0) throw new Error(`Unknown field "${String(field)}" in ${location}`);
+    fields.push(...nested);
   }
-  return value;
+  return fields;
 }
 
 function accessRules(

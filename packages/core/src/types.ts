@@ -1224,15 +1224,28 @@ export interface QueryEngineDefaultsConfig {
  * Narrows what a request may filter, sort, search and facet on. Never widens the resource's own
  * `query` settings: every rule only removes fields.
  */
+/** Every relation path above a field: `"customer.group.name"` gives `"customer" | "customer.group"`. */
+export type QueryFieldRelationPath<TField extends string> =
+  TField extends `${infer THead}.${infer TRest}`
+    ? THead | `${THead}.${QueryFieldRelationPath<TRest>}`
+    : never;
+
+/** A field, or a relation path standing for every field under it. */
+export type QueryFieldRulePath<TField extends string> = TField | QueryFieldRelationPath<TField>;
+
+/**
+ * Field rules. Each list takes field paths or relation paths: `hidden: ["customer"]` hides every
+ * field under `customer`.
+ */
 export interface ResourceFieldAccessRules<TField extends string = string> {
   /** Fields that cannot be filtered, sorted, searched or faceted. */
-  hidden?: readonly TField[];
-  filters?: { disabled?: readonly TField[] };
-  sort?: { disabled?: readonly TField[] };
+  hidden?: readonly QueryFieldRulePath<TField>[];
+  filters?: { disabled?: readonly QueryFieldRulePath<TField>[] };
+  sort?: { disabled?: readonly QueryFieldRulePath<TField>[] };
   /** Only these fields may be searched (intersected with `query.search.allowed`). */
-  search?: { allowed?: readonly TField[] };
+  search?: { allowed?: readonly QueryFieldRulePath<TField>[] };
   /** Only these fields may be faceted (intersected with `query.facets.allowed`). */
-  facets?: { allowed?: readonly TField[] };
+  facets?: { allowed?: readonly QueryFieldRulePath<TField>[] };
 }
 
 /**
@@ -1247,8 +1260,8 @@ export type ResourceViewQueryable<TField extends string = string> =
   | "selected"
   | {
       from: "selected";
-      include?: readonly TField[];
-      exclude?: readonly TField[];
+      include?: readonly QueryFieldRulePath<TField>[];
+      exclude?: readonly QueryFieldRulePath<TField>[];
     }
   | ResourceFieldAccessRules<TField>;
 
