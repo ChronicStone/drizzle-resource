@@ -1,6 +1,12 @@
 import type { ConfiguredEngine, ModelDefinitions } from "./model-types.js";
-import { compileProjection, hasModelPolicies, resolveModels, validateModels } from "./models.js";
-import type { Projection } from "./models.js";
+import {
+  compileProjection,
+  hasModelPolicies,
+  resolveModels,
+  selectedFieldPaths,
+  validateModels,
+} from "./models.js";
+import type { Projection, RuntimeView } from "./models.js";
 import { resolveSummarySelection, resolveSummaryShape } from "./summary.js";
 import type {
   DefineResourceOptions,
@@ -24,7 +30,13 @@ import type {
   ResourceQueryDefaultsConfig,
   QueryScanRequest,
   QueryScanBatch,
+  QueryScanIdsBatch,
   QueryCountMode,
+  QueryEngineDefaultsConfig,
+  QueryFilterBuilder,
+  QueryFilterInput,
+  QuerySortNulls,
+  ResourceFieldAccessRules,
 } from "./types.js";
 import {
   buildFieldRegistry,
@@ -44,60 +56,265 @@ import { isAboveCap, skippedFacets, withFacetStatus } from "./capped.js";
 import { createIndexCheckRegistry, runIndexChecks } from "./index-check.js";
 import type { CheckIndexesOptions, IndexCheckTarget } from "./index-check.js";
 
+function toFilterNodes(input: QueryFilterInput): QueryFilterNode[] {
+  if (!input) return [];
+  return Array.isArray(input) ? input : [input];
+}
+
 function normalizeRequest(
-  request: QueryRequestInput,
+  input: QueryRequestInput | undefined,
   defaultSearchFields: readonly string[],
-  defaults?: ResourceQueryDefaultsConfig,
+  defaults: ResourceQueryDefaultsConfig | undefined,
+  filterBuilder: QueryFilterBuilder<string>,
 ): QueryRequest {
-  const search = request.search ?? { value: "", fields: [] };
+  const request: QueryRequestInput = input ?? {};
+  const rawSearch = request.search;
+  const search =
+    typeof rawSearch === "string"
+      ? { value: rawSearch, fields: [] as string[] }
+      : (rawSearch ?? { value: "", fields: [] as string[] });
   const defaultPageIndex = defaults?.pagination?.pageIndex ?? 1;
   const defaultPageSize = defaults?.pagination?.pageSize ?? 25;
-  const requestedPagination: QueryRequestInput["pagination"] =
-    request.pagination ??
-    (defaults?.pagination?.mode === "cursor"
-      ? { mode: "cursor", pageSize: defaultPageSize }
-      : { mode: "offset", pageIndex: defaultPageIndex, pageSize: defaultPageSize });
-  const searchFields = search.fields?.length > 0 ? search.fields : defaultSearchFields;
-  const requestedMode = requestedPagination.mode ?? defaults?.pagination?.mode ?? "offset";
+  const requested: {
+    mode?: "offset" | "cursor";
+    cursor?: string | null;
+    pageIndex?: number;
+    pageSize?: number;
+    count?: QueryRequest["pagination"]["count"];
+  } = request.pagination ?? {};
+  // Without a mode, the keys sent say which pagination is meant; otherwise the default mode applies.
+  const requestedMode =
+    requested.mode ??
+    (requested.cursor !== undefined
+      ? "cursor"
+      : requested.pageIndex !== undefined
+        ? "offset"
+        : (defaults?.pagination?.mode ?? "offset"));
+  const searchFields = (search.fields?.length ?? 0) > 0 ? search.fields! : defaultSearchFields;
   const defaultCount =
-    defaults?.pagination?.mode === requestedMode ? defaults.pagination.count : undefined;
+    (defaults?.pagination?.mode ?? "offset") === requestedMode
+      ? defaults?.pagination?.count
+      : undefined;
+  const pageSize = (requested.pageSize ?? 0) > 0 ? requested.pageSize! : defaultPageSize;
   const pagination =
     requestedMode === "cursor"
       ? {
           mode: "cursor" as const,
-          cursor: "cursor" in requestedPagination ? (requestedPagination.cursor ?? null) : null,
-          pageSize:
-            requestedPagination.pageSize > 0 ? requestedPagination.pageSize : defaultPageSize,
-          count: requestedPagination.count ?? defaultCount ?? ("none" as const),
+          cursor: requested.cursor ?? null,
+          pageSize,
+          count: requested.count ?? defaultCount ?? ("none" as const),
         }
       : {
           mode: "offset" as const,
-          pageIndex:
-            "pageIndex" in requestedPagination && requestedPagination.pageIndex > 0
-              ? requestedPagination.pageIndex
-              : defaultPageIndex,
-          pageSize:
-            requestedPagination.pageSize > 0 ? requestedPagination.pageSize : defaultPageSize,
-          count: requestedPagination.count ?? defaultCount ?? ("exact" as const),
+          pageIndex: (requested.pageIndex ?? 0) > 0 ? requested.pageIndex! : defaultPageIndex,
+          pageSize,
+          count: requested.count ?? defaultCount ?? ("exact" as const),
         };
   const requestedSorting =
-    request.sorting?.length > 0 ? request.sorting : [...(defaults?.sorting ?? [])];
+    (request.sorting?.length ?? 0) > 0 ? request.sorting! : [...(defaults?.sorting ?? [])];
   const sorting = !requestedSorting.some(({ key }) => key === "id")
     ? [...requestedSorting, { key: "id", dir: requestedSorting.at(-1)?.dir ?? ("asc" as const) }]
     : requestedSorting;
+  const filters =
+    typeof request.filters === "function"
+      ? toFilterNodes(request.filters(filterBuilder))
+      : (request.filters ?? []);
 
   return {
     ...request,
     context: {},
     pagination,
     sorting,
-    filters: request.filters ?? [],
+    filters,
     search: {
-      ...search,
       value: typeof search.value === "string" ? search.value : "",
       fields: [...searchFields],
     },
+  } as QueryRequest;
+}
+
+/** What one request may query: rules from the active view and `query.access`, intersected. */
+interface FieldRules {
+  /** Only these fields, when set. */
+  visible?: ReadonlySet<string>;
+  hidden: ReadonlySet<string>;
+  filtersDisabled: ReadonlySet<string>;
+  sortDisabled: ReadonlySet<string>;
+  searchAllowed?: ReadonlySet<string>;
+  facetsAllowed?: ReadonlySet<string>;
+}
+
+type FieldUse = "filter" | "sort" | "search" | "facet";
+
+function allowsField(rules: FieldRules, field: string, use: FieldUse) {
+  if (rules.visible && !rules.visible.has(field)) return false;
+  if (rules.hidden.has(field)) return false;
+  switch (use) {
+    case "filter":
+      return !rules.filtersDisabled.has(field);
+    case "sort":
+      return !rules.sortDisabled.has(field);
+    case "search":
+      return !rules.searchAllowed || rules.searchAllowed.has(field);
+    case "facet":
+      return !rules.facetsAllowed || rules.facetsAllowed.has(field);
+  }
+}
+
+function intersect(left?: ReadonlySet<string>, right?: ReadonlySet<string>) {
+  if (!left) return right;
+  if (!right) return left;
+  return new Set([...left].filter((field) => right.has(field)));
+}
+
+function combineRules(rules: FieldRules[]): FieldRules {
+  return rules.reduce((left, right) => ({
+    visible: intersect(left.visible, right.visible),
+    hidden: new Set([...left.hidden, ...right.hidden]),
+    filtersDisabled: new Set([...left.filtersDisabled, ...right.filtersDisabled]),
+    sortDisabled: new Set([...left.sortDisabled, ...right.sortDisabled]),
+    searchAllowed: intersect(left.searchAllowed, right.searchAllowed),
+    facetsAllowed: intersect(left.facetsAllowed, right.facetsAllowed),
+  }));
+}
+
+function fieldList(value: unknown, location: string, known: ReadonlySet<string>): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error(`${location} must be an array of field paths`);
+  for (const field of value) {
+    if (typeof field !== "string" || !known.has(field)) {
+      throw new Error(`Unknown field "${String(field)}" in ${location}`);
+    }
+  }
+  return value;
+}
+
+function accessRules(
+  rules: ResourceFieldAccessRules,
+  location: string,
+  known: ReadonlySet<string>,
+): FieldRules {
+  if (!rules || typeof rules !== "object" || Array.isArray(rules)) {
+    throw new Error(`${location} must be "selected", { from: "selected" } or a rules object`);
+  }
+  const optional = (value: unknown, path: string) =>
+    value === undefined ? undefined : new Set(fieldList(value, `${location}.${path}`, known));
+  return {
+    hidden: new Set(fieldList(rules.hidden, `${location}.hidden`, known)),
+    filtersDisabled: new Set(
+      fieldList(rules.filters?.disabled, `${location}.filters.disabled`, known),
+    ),
+    sortDisabled: new Set(fieldList(rules.sort?.disabled, `${location}.sort.disabled`, known)),
+    searchAllowed: optional(rules.search?.allowed, "search.allowed"),
+    facetsAllowed: optional(rules.facets?.allowed, "facets.allowed"),
   };
+}
+
+const noRules: FieldRules = {
+  hidden: new Set(),
+  filtersDisabled: new Set(),
+  sortDisabled: new Set(),
+};
+
+/** Built-in < engine `defaults` < resource `query`, section by section. */
+function mergeQueryDefaults(engine: QueryEngineDefaultsConfig | undefined, query: any): any {
+  if (!engine) return query;
+  const {
+    mode,
+    pageIndex,
+    pageSize,
+    count,
+    modes,
+    countCap,
+    maxCount,
+  }: NonNullable<QueryEngineDefaultsConfig["pagination"]> = engine.pagination ?? {};
+  const defined = (value: Record<string, unknown>) =>
+    Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined));
+  // `sort.nulls` is merged per field when the resource is defined.
+  return {
+    ...query,
+    pagination: { ...defined({ modes, countCap, maxCount }), ...query?.pagination },
+    defaults: {
+      ...query?.defaults,
+      pagination: {
+        ...defined({ mode, pageIndex, pageSize, count }),
+        ...query?.defaults?.pagination,
+      },
+    },
+    validation: { ...engine.validation, ...query?.validation },
+    facets: { ...defined({ ...engine.facets }), ...query?.facets },
+  };
+}
+
+function resolveDefaultViews(
+  root: unknown,
+  option: unknown,
+  views: Record<string, RuntimeView>,
+  hydration: { defaults?: { query?: string; findById?: string } } | undefined,
+): { query?: string; findById?: string } | undefined {
+  if (option === undefined) return undefined;
+  const name = String(root);
+  let resolved: { query?: string; findById?: string };
+  if (typeof option === "string") resolved = { query: option, findById: option };
+  else if (option && typeof option === "object" && !Array.isArray(option)) {
+    const { query, findById, ...rest } = option as Record<string, unknown>;
+    const unknown = Object.keys(rest)[0];
+    if (unknown !== undefined) {
+      throw new Error(`Unknown defaultView operation "${unknown}" for resource "${name}"`);
+    }
+    resolved = Object.fromEntries(
+      Object.entries({ query, findById }).filter(([, view]) => view !== undefined),
+    ) as typeof resolved;
+  } else {
+    throw new Error(
+      `defaultView for resource "${name}" must be a view name or { query?, findById? }`,
+    );
+  }
+  for (const operation of ["query", "findById"] as const) {
+    const view = resolved[operation];
+    if (view === undefined) continue;
+    if (typeof view !== "string" || !Object.hasOwn(views, view)) {
+      throw new Error(`Unknown default view "${String(view)}" for resource "${name}"`);
+    }
+    if (hydration?.defaults?.[operation] !== undefined) {
+      throw new Error(
+        `Resource "${name}" sets both defaultView.${operation} and hydration.defaults.${operation}: keep one`,
+      );
+    }
+  }
+  return resolved;
+}
+
+/** The scan page after `info`, or `undefined` when the scan is done. */
+function nextScanPage(
+  current: QueryRequest,
+  info: QueryResponse["pageInfo"],
+  batchSize: number,
+): QueryRequest | undefined {
+  if (info.mode === "cursor") {
+    if (!info.nextCursor) return undefined;
+    if (current.pagination.mode === "cursor" && info.nextCursor === current.pagination.cursor) {
+      throw new Error("Scan pagination did not advance");
+    }
+    return {
+      ...current,
+      pagination: { mode: "cursor", cursor: info.nextCursor, pageSize: batchSize, count: "none" },
+    };
+  }
+  if (!info.hasNextPage) return undefined;
+  return {
+    ...current,
+    pagination: {
+      mode: "offset",
+      pageIndex: info.pageIndex + 1,
+      pageSize: batchSize,
+      count: "none",
+    },
+  };
+}
+
+function isSortNulls(value: unknown): value is QuerySortNulls {
+  return value === "first" || value === "last";
 }
 
 function assertRequestLimits(
@@ -377,6 +594,8 @@ export function createQueryEngine<
   relations: TRelations;
   /** Called for every statement the engine runs. See `QueryEngineConfig.onQuery`. */
   onQuery?: QueryObserver;
+  /** Defaults every resource of this engine starts from. See `QueryEngineConfig.defaults`. */
+  defaults?: QueryEngineDefaultsConfig;
   models?: ModelDefinitions<TSchema, TDb> &
     TModels &
     Record<Exclude<keyof TModels, keyof TSchema>, never>;
@@ -450,7 +669,12 @@ export function createQueryEngine<
         relations: TRelationsConfig;
       },
     ): QueryResource<TDb, TSchema, TRelations, TRoot, TRelationsConfig, TContext, TRow, THydration>;
-    function defineResource(root: any, options: any): any {
+    function defineResource(root: any, definition: any): any {
+      // Built-in < engine `defaults` < resource `query`, section by section.
+      const options = {
+        ...definition,
+        query: mergeQueryDefaults(inputConfig.defaults, definition.query),
+      };
       const relationsClause = options.relations as any;
       const hydrationClause = options.hydration as
         | {
@@ -492,9 +716,24 @@ export function createQueryEngine<
         return defaultProfile ? hydrationClause!.profiles[defaultProfile] : relationsClause;
       }
 
+      const views = (options.views ?? {}) as Record<string, RuntimeView>;
       const viewProjections = new Map<string, Projection>();
-      for (const [name, view] of Object.entries(options.views ?? {})) {
+      for (const [name, view] of Object.entries(views)) {
         viewProjections.set(name, compileProjection(config, root, relationsClause, view as any));
+      }
+      const defaultViews = resolveDefaultViews(
+        root,
+        definition.defaultView,
+        views,
+        hydrationClause,
+      );
+      /** The view a call runs with: its own, else the operation's default unless it loads. */
+      function activeView(
+        operation: "query" | "findById",
+        view: string | undefined,
+        load: unknown,
+      ): string | undefined {
+        return view ?? (load === undefined ? defaultViews?.[operation] : undefined);
       }
       const defaultProjections = new WeakMap<object, Projection | undefined>();
       const emptyRelations = {};
@@ -560,11 +799,13 @@ export function createQueryEngine<
           trustedFieldRegistry.has(field),
         ),
       ) as Set<any>;
+      const defaultPaginationMode = options.query?.defaults?.pagination?.mode ?? "offset";
+      // A cursor default with no mode list set anywhere means cursor pages only.
       const paginationModes = new Set<"offset" | "cursor">(
-        options.query?.pagination?.modes ?? ["offset"],
+        options.query?.pagination?.modes ??
+          (defaultPaginationMode === "cursor" ? ["cursor"] : ["offset"]),
       );
       assertGuardOptions(root, options.query);
-      const defaultPaginationMode = options.query?.defaults?.pagination?.mode ?? "offset";
       if (paginationModes.size === 0) {
         throw new Error(`Resource "${String(root)}" must allow at least one pagination mode`);
       }
@@ -579,6 +820,107 @@ export function createQueryEngine<
 
       const filterBuilder = createQueryFilterBuilder<any>();
 
+      const engineNulls = inputConfig.defaults?.sort?.nulls;
+      const resourceNulls = definition.query?.sort?.nulls;
+      if (engineNulls !== undefined && !isSortNulls(engineNulls)) {
+        throw new Error(`Engine defaults.sort.nulls must be "first" or "last"`);
+      }
+      if (
+        resourceNulls !== undefined &&
+        !isSortNulls(resourceNulls) &&
+        (!resourceNulls || typeof resourceNulls !== "object" || Array.isArray(resourceNulls))
+      ) {
+        throw new Error(
+          `Sort nulls for resource "${String(root)}" must be "first", "last" or a map of fields`,
+        );
+      }
+      const sortNulls: { default?: QuerySortNulls; fields: Record<string, QuerySortNulls> } = {
+        ...((isSortNulls(resourceNulls) ? resourceNulls : engineNulls) === undefined
+          ? {}
+          : { default: isSortNulls(resourceNulls) ? resourceNulls : engineNulls }),
+        fields: {},
+      };
+      if (resourceNulls && typeof resourceNulls === "object") {
+        for (const [field, nulls] of Object.entries(resourceNulls)) {
+          if (!trustedFieldRegistry.has(field)) {
+            throw new Error(`Unknown sort nulls field "${field}" for resource "${String(root)}"`);
+          }
+          if (nulls === undefined) continue;
+          if (!isSortNulls(nulls)) {
+            throw new Error(
+              `Sort nulls for "${field}" on resource "${String(root)}" must be "first" or "last"`,
+            );
+          }
+          sortNulls.fields[field] = nulls;
+        }
+      }
+
+      // Every path a field rule may name: the trusted registry plus the fields `filters.disabled`
+      // removes from it.
+      const knownRuleFields = new Set<string>([
+        ...trustedFieldRegistry.keys(),
+        ...((options.query?.filters?.disabled ?? []) as string[]),
+      ]);
+      function selectedRules(name: string, include: unknown, exclude: unknown): FieldRules {
+        const location = `view "${name}" queryable`;
+        const visible = new Set(
+          selectedFieldPaths(config, root, views[name]!).filter((field) =>
+            knownRuleFields.has(field),
+          ),
+        );
+        for (const field of fieldList(include, `${location}.include`, knownRuleFields))
+          visible.add(field);
+        for (const field of fieldList(exclude, `${location}.exclude`, knownRuleFields))
+          visible.delete(field);
+        return { ...noRules, visible };
+      }
+      /** Each view's `queryable`, and what `access` applies for `{ view }`, compiled once. */
+      const viewRules = new Map<string, { queryable?: FieldRules; access: FieldRules }>();
+      for (const [name, view] of Object.entries(views)) {
+        const queryable = view.queryable as any;
+        let compiled: FieldRules | undefined;
+        if (queryable === undefined) compiled = undefined;
+        else if (queryable === "selected") compiled = selectedRules(name, undefined, undefined);
+        else if (queryable && typeof queryable === "object" && "from" in queryable) {
+          if (queryable.from !== "selected") {
+            throw new Error(`View "${name}" queryable.from must be "selected"`);
+          }
+          compiled = selectedRules(name, queryable.include, queryable.exclude);
+        } else {
+          compiled = accessRules(queryable, `view "${name}" queryable`, knownRuleFields);
+        }
+        viewRules.set(name, {
+          queryable: compiled,
+          access: compiled ?? selectedRules(name, undefined, undefined),
+        });
+      }
+      /** The rules of one request: the active view's `queryable`, then `query.access(context)`. */
+      function requestRules(context: unknown, view: string | undefined): FieldRules | undefined {
+        const rules: FieldRules[] = [];
+        const fromView = view === undefined ? undefined : viewRules.get(view)?.queryable;
+        if (fromView) rules.push(fromView);
+        const access = options.query?.access?.(context);
+        if (access !== undefined && access !== null) {
+          if (typeof access !== "object" || Array.isArray(access)) {
+            throw new Error(
+              `query.access for resource "${String(root)}" must return { view }, a rules object, null or undefined`,
+            );
+          }
+          if ("view" in access) {
+            const compiled = viewRules.get(access.view);
+            if (!compiled) {
+              throw new Error(
+                `Unknown view "${String(access.view)}" returned by query.access for resource "${String(root)}"`,
+              );
+            }
+            rules.push(compiled.access);
+          } else {
+            rules.push(accessRules(access, "query.access", knownRuleFields));
+          }
+        }
+        return rules.length > 0 ? combineRules(rules) : undefined;
+      }
+
       const indexCheckTarget: IndexCheckTarget = {
         key: String(root),
         table: config.schema[root] as IndexCheckTarget["table"],
@@ -590,6 +932,7 @@ export function createQueryEngine<
         trustedFields: trustedFieldRegistry,
         scope: options.query?.scope,
         sortDefaults: options.query?.sort?.defaults ?? [],
+        sortNulls,
         search: {
           explicit: options.query?.search?.allowed !== undefined,
           allowed: Array.from(allowedSearchFields),
@@ -631,6 +974,7 @@ export function createQueryEngine<
         relationGraph: config.relations,
         relations: relationsClause,
         hydration: hydrationClause,
+        defaultViews,
         views: options.views,
         models: config.models,
         getSummaryShape() {
@@ -654,6 +998,7 @@ export function createQueryEngine<
           },
           sort: {
             disabled: disabledSortFields,
+            nulls: sortNulls,
           },
           filters: {
             hidden: hiddenFilterFields,
@@ -697,13 +1042,16 @@ export function createQueryEngine<
           db,
           execution,
         }: {
-          request: QueryRequestInput;
+          request?: QueryRequestInput;
           context?: any;
           db?: QueryEngineDb;
           execution?: ResourceQueryExecutionOptions;
         }) => {
           if (!options.summary) throw new Error(`No summary defined for resource "${root}"`);
-          const normalizedRequest = prepareRequest(request, context, { execution });
+          const normalizedRequest = prepareRequest(request, context, {
+            execution,
+            view: activeView("query", undefined, undefined),
+          });
           const utils = createQueryResourceUtils(config, { resource: trustedResource, db });
           return (
             await utils.executeSummaryQuery({
@@ -723,7 +1071,7 @@ export function createQueryEngine<
         }: {
           view?: string;
           summary?: boolean;
-          request: QueryRequestInput;
+          request?: QueryRequestInput;
           context?: any;
           db?: QueryEngineDb;
           execution?: ResourceQueryExecutionOptions;
@@ -737,7 +1085,7 @@ export function createQueryEngine<
           analyze = false,
           summary,
         }: {
-          request: QueryRequestInput;
+          request?: QueryRequestInput;
           context?: any;
           db?: QueryEngineDb;
           execution?: ResourceQueryExecutionOptions;
@@ -756,7 +1104,10 @@ export function createQueryEngine<
               `explain() cannot explain resource "${String(root)}": its ${options.strategy.query ? "strategy.query" : "strategy.ids"} runs your own statements`,
             );
           }
-          const prepared = prepareRequest(request, context, { execution });
+          const prepared = prepareRequest(request, context, {
+            execution,
+            view: activeView("query", undefined, undefined),
+          });
           const captured: CapturedStatement[] = [];
           const planning: QueryEvent[] = [];
           const notes: string[] = [];
@@ -808,6 +1159,7 @@ export function createQueryEngine<
           });
         },
         scan: executeScan,
+        scanIds: executeScanIds,
         findById: async ({
           id,
           context,
@@ -850,12 +1202,15 @@ export function createQueryEngine<
           db,
           execution,
         }: {
-          request: QueryRequestInput;
+          request?: QueryRequestInput;
           context?: any;
           db?: QueryEngineDb;
           execution?: ResourceQueryExecutionOptions;
         }): Promise<any> => {
-          const normalizedRequest = prepareRequest(request, context, { execution });
+          const normalizedRequest = prepareRequest(request, context, {
+            execution,
+            view: activeView("query", undefined, undefined),
+          });
           const utils = createQueryResourceUtils(config, {
             resource: trustedResource,
             db,
@@ -868,7 +1223,7 @@ export function createQueryEngine<
           db,
           execution,
         }: {
-          request: QueryRequestInput;
+          request?: QueryRequestInput;
           context?: any;
           db?: QueryEngineDb;
           execution?: ResourceQueryExecutionOptions;
@@ -878,7 +1233,10 @@ export function createQueryEngine<
               `Resource "${String(root)}" has a custom query or ids strategy: idsQuery cannot match what it returns`,
             );
           }
-          const normalizedRequest = prepareRequest(request, context, { execution });
+          const normalizedRequest = prepareRequest(request, context, {
+            execution,
+            view: activeView("query", undefined, undefined),
+          });
           const utils = createQueryResourceUtils(config, {
             resource: trustedResource,
             db,
@@ -895,7 +1253,7 @@ export function createQueryEngine<
           view,
         }: {
           view?: string;
-          request: QueryRequestInput;
+          request?: QueryRequestInput;
           ids: unknown[];
           context?: any;
           db?: QueryEngineDb;
@@ -904,7 +1262,8 @@ export function createQueryEngine<
         }): Promise<any> => {
           if (view !== undefined && load !== undefined)
             throw new Error("Use either view or load, not both");
-          const normalizedRequest = prepareRequest(request, context, { execution });
+          const active = activeView("query", view, load);
+          const normalizedRequest = prepareRequest(request, context, { execution, view: active });
           const hydrationRelations = resolveHydrationRelations("query", load);
           const utils = createQueryResourceUtils(config, {
             resource: trustedResource,
@@ -916,7 +1275,7 @@ export function createQueryEngine<
             context,
             utils,
             hydrationRelations,
-            resolveProjection(hydrationRelations, view),
+            resolveProjection(hydrationRelations, active),
           );
         },
         queryFacets: async ({
@@ -926,13 +1285,17 @@ export function createQueryEngine<
           db,
           execution,
         }: {
-          request: QueryRequestInput;
+          request?: QueryRequestInput;
           facets: QueryFacetRequest[];
           context?: any;
           db?: QueryEngineDb;
           execution?: ResourceQueryExecutionOptions;
         }): Promise<any> => {
-          const normalizedRequest = prepareRequest(request, context, { execution });
+          const normalizedRequest = prepareRequest(request, context, {
+            execution,
+            view: activeView("query", undefined, undefined),
+            facets,
+          });
           const limits = resolveExecutionLimits(resource.queryConfig.validation, execution);
           const utils = createQueryResourceUtils(config, {
             resource: trustedResource,
@@ -972,29 +1335,12 @@ export function createQueryEngine<
       ): Promise<TResult> {
         if (args.view !== undefined && args.load !== undefined)
           throw new Error("Use either view or load, not both");
-        const batchSize = args.batchSize ?? 1000;
-        if (!Number.isSafeInteger(batchSize) || batchSize < 1) {
-          throw new Error("Scan batch size must be a positive safe integer");
-        }
+        const { batchSize, count } = scanOptions(args);
         args.signal?.throwIfAborted();
-        const count = args.count ?? "none";
-        if (count !== "none" && count !== "exact") {
-          throw new Error(`A scan reports an exact total or none, not "${count}"`);
-        }
-        const request = prepareRequest(
-          {
-            filters: args.request?.filters ?? [],
-            sorting: args.request?.sorting ?? [],
-            search: args.request?.search ?? { value: "", fields: [] },
-            pagination: paginationModes.has("cursor")
-              ? { mode: "cursor", cursor: null, pageSize: batchSize, count }
-              : { mode: "offset", pageIndex: 1, pageSize: batchSize, count },
-          },
-          args.context,
-          { execution: { maxPageSize: batchSize }, keepCount: true },
-        );
+        const active = activeView("query", args.view, args.load);
+        const request = prepareScanRequest(args, batchSize, count, active);
         const hydrationRelations = resolveHydrationRelations("query", args.load);
-        const projection = resolveProjection(hydrationRelations, args.view);
+        const projection = resolveProjection(hydrationRelations, active);
         const scanDatabase = args.db ?? defaultDatabase(config);
         assertRunnable(scanDatabase);
         return withScanDatabase(scanDatabase, async (database) => {
@@ -1071,36 +1417,9 @@ export function createQueryEngine<
               if (response.pageInfo.rowCount !== null) totalRows = response.pageInfo.rowCount;
               if (!response.rows.length) return;
               yield { rows: response.rows, ...(totalRows === undefined ? {} : { totalRows }) };
-              const info = response.pageInfo;
-              if (info.mode === "cursor") {
-                if (!info.nextCursor) return;
-                if (
-                  current.pagination.mode === "cursor" &&
-                  info.nextCursor === current.pagination.cursor
-                ) {
-                  throw new Error("Scan pagination did not advance");
-                }
-                current = {
-                  ...current,
-                  pagination: {
-                    mode: "cursor",
-                    cursor: info.nextCursor,
-                    pageSize: batchSize,
-                    count: "none",
-                  },
-                };
-              } else {
-                if (!info.hasNextPage) return;
-                current = {
-                  ...current,
-                  pagination: {
-                    mode: "offset",
-                    pageIndex: info.pageIndex + 1,
-                    pageSize: batchSize,
-                    count: "none",
-                  },
-                };
-              }
+              const next = nextScanPage(current, response.pageInfo, batchSize);
+              if (!next) return;
+              current = next;
             }
           }
           const pages = paginate();
@@ -1111,6 +1430,106 @@ export function createQueryEngine<
           } finally {
             await pages.return();
           }
+        });
+      }
+
+      function prepareScanRequest(
+        args: { request?: QueryScanRequest; context?: any },
+        batchSize: number,
+        count: "none" | "exact",
+        view: string | undefined,
+      ) {
+        return prepareRequest(
+          {
+            filters: args.request?.filters,
+            sorting: args.request?.sorting,
+            search: args.request?.search,
+            pagination: paginationModes.has("cursor")
+              ? { mode: "cursor", cursor: null, pageSize: batchSize, count }
+              : { mode: "offset", pageIndex: 1, pageSize: batchSize, count },
+          },
+          args.context,
+          { execution: { maxPageSize: batchSize }, keepCount: true, view },
+        );
+      }
+
+      function scanOptions(args: { batchSize?: number; count?: QueryCountMode }) {
+        const batchSize = args.batchSize ?? 1000;
+        if (!Number.isSafeInteger(batchSize) || batchSize < 1) {
+          throw new Error("Scan batch size must be a positive safe integer");
+        }
+        const count = args.count ?? "none";
+        if (count !== "none" && count !== "exact") {
+          throw new Error(`A scan reports an exact total or none, not "${count}"`);
+        }
+        return { batchSize, count };
+      }
+
+      async function executeScanIds<TResult>(
+        args: {
+          request?: QueryScanRequest;
+          context?: any;
+          db?: QueryEngineDb;
+          batchSize?: number;
+          count?: QueryCountMode;
+          signal?: AbortSignal;
+        },
+        consume: (batches: AsyncIterable<QueryScanIdsBatch>) => Promise<TResult>,
+      ): Promise<TResult> {
+        const { batchSize, count } = scanOptions(args);
+        args.signal?.throwIfAborted();
+        const request = prepareScanRequest(
+          args,
+          batchSize,
+          count,
+          activeView("query", undefined, undefined),
+        );
+        const scanDatabase = args.db ?? defaultDatabase(config);
+        assertRunnable(scanDatabase);
+        async function run(pages: AsyncGenerator<QueryScanIdsBatch>) {
+          try {
+            const result = await consume(pages);
+            args.signal?.throwIfAborted();
+            return result;
+          } finally {
+            await pages.return(undefined);
+          }
+        }
+        return withScanDatabase(scanDatabase, async (database) => {
+          const utils = createQueryResourceUtils(config, {
+            resource: trustedResource,
+            db: database,
+          });
+          if (isPostgresDatabase(database) && !options.strategy?.query && !options.strategy?.ids) {
+            return utils.scanIds(
+              { request, count, batchSize, signal: args.signal },
+              async (batches) => {
+                async function* guarded() {
+                  for await (const batch of batches) {
+                    args.signal?.throwIfAborted();
+                    yield batch;
+                  }
+                }
+                return run(guarded());
+              },
+            );
+          }
+          async function* paginate(): AsyncGenerator<QueryScanIdsBatch> {
+            let current = request;
+            let totalRows: number | undefined;
+            while (true) {
+              args.signal?.throwIfAborted();
+              const { ids, pageInfo } = await executeIds(current, args.context, utils);
+              args.signal?.throwIfAborted();
+              if (pageInfo.rowCount !== null) totalRows = pageInfo.rowCount;
+              if (!ids.length) return;
+              yield { ids, ...(totalRows === undefined ? {} : { totalRows }) };
+              const next = nextScanPage(current, pageInfo, batchSize);
+              if (!next) return;
+              current = next;
+            }
+          }
+          return run(paginate());
         });
       }
 
@@ -1129,7 +1548,7 @@ export function createQueryEngine<
       }: {
         view?: string;
         summary?: boolean;
-        request: QueryRequestInput;
+        request?: QueryRequestInput;
         /** An already normalized request, so a caller that needed it does not prepare twice. */
         prepared?: QueryRequest;
         /** Capture the statements instead of running them, as `explain` does. */
@@ -1143,8 +1562,9 @@ export function createQueryEngine<
       }) {
         if (view !== undefined && load !== undefined)
           throw new Error("Use either view or load, not both");
+        const active = activeView(operation, view, load);
         const normalizedRequest =
-          prepared ?? prepareRequest(request, context, { execution, trustedInput });
+          prepared ?? prepareRequest(request, context, { execution, trustedInput, view: active });
         const limits = resolveExecutionLimits(resource.queryConfig.validation, execution);
         const hydrationRelations = resolveHydrationRelations(operation, load);
         const utils = createQueryResourceUtils(config, {
@@ -1152,7 +1572,7 @@ export function createQueryEngine<
           db,
           ...(dry ? { capture: dry.capture, tap: dry.tap } : {}),
         });
-        const projection = resolveProjection(hydrationRelations, view);
+        const projection = resolveProjection(hydrationRelations, active);
         if (summary && !options.summary)
           throw new Error(`No summary defined for resource "${root}"`);
         const aggregate = summary
@@ -1247,19 +1667,36 @@ export function createQueryEngine<
       }
 
       function prepareRequest(
-        request: QueryRequestInput,
+        request: QueryRequestInput | undefined,
         context: any,
         executionOptions: {
           execution?: ResourceQueryExecutionOptions;
           trustedInput?: boolean;
           /** A scan is the server's own call: its exact total is never lowered. */
           keepCount?: boolean;
+          /** The view the call runs with: its `queryable` narrows what the request may name. */
+          view?: string;
+          /** Facets requested next to the request (`queryFacets`), checked like its own. */
+          facets?: QueryFacetRequest[];
         } = {},
       ) {
-        const normalized = normalizeRequest(request, defaultFields as readonly string[], {
-          pagination: options.query?.defaults?.pagination,
-          sorting: options.query?.sort?.defaults,
-        });
+        // `findById` builds its own request: only the scope applies to it.
+        const rules = executionOptions.trustedInput
+          ? undefined
+          : requestRules(context, executionOptions.view);
+        // A search without fields reads the defaults the rules leave, never a field they hide.
+        const searchDefaults = rules
+          ? (defaultFields as string[]).filter((field) => allowsField(rules, field, "search"))
+          : (defaultFields as string[]);
+        const normalized = normalizeRequest(
+          request,
+          searchDefaults,
+          {
+            pagination: options.query?.defaults?.pagination,
+            sorting: options.query?.sort?.defaults,
+          },
+          filterBuilder,
+        );
         const ceiling = resource.queryConfig.pagination.maxCount;
         const normalizedRequest =
           !executionOptions.keepCount && countCost[normalized.pagination.count] > countCost[ceiling]
@@ -1275,13 +1712,13 @@ export function createQueryEngine<
 
         const inputResource = executionOptions.trustedInput ? trustedResource : resource;
 
-        const suppliedSorting = request.sorting?.length
+        const suppliedSorting = request?.sorting?.length
           ? request.sorting
           : (options.query?.sort?.defaults ?? []);
         // The normalizer's ID tie-breaker is internal; explicit client ID sorts remain public input.
+        const internalId = !suppliedSorting.some(({ key }: { key: string }) => key === "id");
         const validationRequest =
-          !inputResource.fields.has("id") &&
-          !suppliedSorting.some(({ key }: { key: string }) => key === "id")
+          !inputResource.fields.has("id") && internalId
             ? {
                 ...normalizedRequest,
                 sorting: normalizedRequest.sorting.filter(({ key }) => key !== "id"),
@@ -1289,6 +1726,16 @@ export function createQueryEngine<
             : normalizedRequest;
         assertKnownFields(inputResource, validationRequest);
         assertKnownFacetFields(inputResource, normalizedRequest.facets ?? []);
+        if (rules) {
+          assertFieldRules(
+            rules,
+            internalId
+              ? normalizedRequest.sorting.filter(({ key }) => key !== "id")
+              : normalizedRequest.sorting,
+            normalizedRequest,
+            [...(normalizedRequest.facets ?? []), ...(executionOptions.facets ?? [])],
+          );
+        }
 
         const scopedRequest = {
           ...normalizedRequest,
@@ -1301,6 +1748,39 @@ export function createQueryEngine<
         assertRequestLimits(scopedRequest, limits);
         assertKnownFields(trustedResource, scopedRequest);
         return scopedRequest;
+      }
+
+      function assertFieldRules(
+        rules: FieldRules,
+        sorting: QueryRequest["sorting"],
+        request: QueryRequest,
+        facets: QueryFacetRequest[],
+      ) {
+        const name = String(root);
+        for (const { key } of sorting) {
+          if (!allowsField(rules, key, "sort")) {
+            throw new Error(`Sorting field "${key}" is not allowed for resource "${name}"`);
+          }
+        }
+        const stack: QueryFilterNode[] = [...request.filters];
+        while (stack.length > 0) {
+          const node = stack.pop()!;
+          if (node.type === "group") {
+            stack.push(...node.children);
+          } else if (!allowsField(rules, node.key, "filter")) {
+            throw new Error(`Filter field "${node.key}" is not allowed for resource "${name}"`);
+          }
+        }
+        for (const field of request.search.fields) {
+          if (!allowsField(rules, field, "search")) {
+            throw new Error(`Search field "${field}" is not allowed for resource "${name}"`);
+          }
+        }
+        for (const facet of facets) {
+          if (!allowsField(rules, facet.key, "facet")) {
+            throw new Error(`Facet field "${facet.key}" is not allowed for resource "${name}"`);
+          }
+        }
       }
 
       async function executeIds(

@@ -54,7 +54,7 @@ async function whereOf(search: { value: string; fields: string[] }) {
       },
     },
   });
-  const request: QueryRequestInput = {
+  const request: QueryRequestInput<any> = {
     pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "none" },
     filters: [],
     sorting: [],

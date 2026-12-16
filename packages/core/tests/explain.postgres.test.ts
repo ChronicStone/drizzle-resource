@@ -334,7 +334,7 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
     const searchRequest = (
       count: "none" | "capped" | "exact",
       value = "ref-29999",
-      extra: Partial<QueryRequestInput> = {},
+      extra: Partial<QueryRequestInput<any>> = {},
     ) =>
       pageRequest({
         pagination: { mode: "offset", pageIndex: 1, pageSize: 25, count },
@@ -350,7 +350,7 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
       },
     });
     const compared = new Set(["ids", "count", "facets", "summary"]);
-    const ranBy = async (request: QueryRequestInput) => {
+    const ranBy = async (request: QueryRequestInput<any>) => {
       fixture.events.length = 0;
       await exactAllowed.query({ request });
       return fixture.events
@@ -454,7 +454,7 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
         facets: { allowed: ["status", "region"], whenCapped: "skip" },
       },
     });
-    const capped = (extra: Partial<QueryRequestInput> = {}) =>
+    const capped = (extra: Partial<QueryRequestInput<any>> = {}) =>
       pageRequest({
         pagination: { ...noCount, count: "capped" },
         facets: [{ key: "status" }],
@@ -607,7 +607,7 @@ describe.skipIf(!fixture.connectionString)("explain on a 300,000-row table", () 
   });
 
   it("prints the report for the console", async () => {
-    const request: QueryRequestInput = pageRequest({
+    const request: QueryRequestInput<any> = pageRequest({
       filters: [is("c", 3), is("d", 3)],
       facets: [{ key: "status" }, { key: "region" }],
     });

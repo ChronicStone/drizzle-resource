@@ -1,9 +1,12 @@
-export { virtual } from "./src/models.js";
-export type { VirtualField } from "./src/models.js";
+export { defineModel, extendView, virtual } from "./src/models.js";
+export type { ExtendedView, VirtualField, VirtualFieldKind } from "./src/models.js";
 export type {
+  AnyResource,
   ConfiguredEngine,
   ModelDefinitions,
   Resource,
+  ResourceDefaultView,
+  ResourceFieldPath,
   ResourceView,
   SummarySelection,
   SummaryResult,
@@ -34,6 +37,7 @@ export {
   resolveQueryRequestContract,
 } from "./src/contracts.js";
 export type {
+  AnyQueryResource,
   DefineResourceOptions,
   DefineQueryResourceOptions,
   GenericObject,
@@ -42,6 +46,7 @@ export type {
   CheckIndexes,
   QueryEngine,
   QueryEngineConfig,
+  QueryEngineDefaultsConfig,
   QueryEngineDb,
   QueryEngineTable,
   QueryEngineRelations,
@@ -68,12 +73,14 @@ export type {
   QueryFilters,
   QueryFilterGroup,
   QueryFilterInput,
+  QueryFiltersInput,
   QueryFilterNode,
   QueryRequest,
   QueryRequestContract,
   QueryRequestInput,
   QueryScanRequest,
   QueryScanBatch,
+  QueryScanIdsBatch,
   QueryOffsetPageInfo,
   QueryOffsetPagination,
   QueryPageInfo,
@@ -82,6 +89,7 @@ export type {
   QueryRequestSchemaOverride,
   QueryRelationsSubset,
   QuerySortDescriptor,
+  QuerySortNulls,
   QuerySorting,
   ResourceHydrationConfig,
   ResourceHydrationProfiles,
@@ -106,6 +114,11 @@ export type {
   QueryResultRowShape,
   QueryRowShape,
   QueryRootKey,
+  QuerySearchInput,
   QuerySearchRequest,
+  QueryTextFieldPath,
   QueryWith,
+  ResourceFieldAccessRules,
+  ResourceQueryAccess,
+  ResourceViewQueryable,
 } from "./src/types.js";

@@ -154,7 +154,7 @@ export function createObserveFixture(options: {
   };
 }
 
-export function pageRequest(extra: Partial<QueryRequestInput> = {}): QueryRequestInput {
+export function pageRequest(extra: Partial<QueryRequestInput<any>> = {}): QueryRequestInput<any> {
   return {
     pagination: { mode: "offset", pageIndex: 1, pageSize: 25, count: "exact" },
     sorting: [{ key: "createdAt", dir: "desc" }],

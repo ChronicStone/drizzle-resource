@@ -1,10 +1,18 @@
 import { Column, getColumns, is, SQL, sql } from "drizzle-orm";
 import type { TypedQueryBuilder } from "drizzle-orm/query-builders/query-builder";
-import type { QueryEngineDb } from "./types.js";
+import type { ModelDefinitions } from "./model-types.js";
+import type { QueryEngineDb, QueryEngineSchema } from "./types.js";
 
-export interface VirtualField<T = unknown, TTable = any, TDb = any> {
+export type VirtualFieldKind = "text" | "number" | "boolean" | "timestamp" | "scalar";
+
+export interface VirtualField<
+  T = unknown,
+  TTable = any,
+  TDb = any,
+  TKind extends VirtualFieldKind = VirtualFieldKind,
+> {
   readonly nullable?: boolean;
-  readonly kind: "text" | "number" | "boolean" | "timestamp" | "scalar";
+  readonly kind: TKind;
   readonly resolve: (table: TTable, context: { db: TDb }) => SQL<T>;
 }
 
@@ -21,10 +29,10 @@ type SingleScalar<Q extends TypedQueryBuilder<any, any>> =
         ? true
         : false;
 
-function expression<T>(kind: VirtualField["kind"], decode: (value: any) => T) {
+function expression<T, TKind extends VirtualFieldKind>(kind: TKind, decode: (value: any) => T) {
   return <TTable, TDb = QueryEngineDb>(
     factory: SQL | ((table: TTable, context: { db: TDb }) => SQL),
-  ): VirtualField<T, TTable, TDb> => ({
+  ): VirtualField<T, TTable, TDb, TKind> => ({
     kind,
     resolve: (table, context) => {
       const value = typeof factory === "function" ? factory(table, context) : factory;
@@ -34,30 +42,30 @@ function expression<T>(kind: VirtualField["kind"], decode: (value: any) => T) {
 }
 
 /** SQL expressions are built lazily, using the owning table alias and current transaction. */
-interface ExpressionFactory<T> {
-  (value: SQL): VirtualField<T>;
+interface ExpressionFactory<T, TKind extends VirtualFieldKind> {
+  (value: SQL): VirtualField<T, any, any, TKind>;
   <TTable, TDb = QueryEngineDb>(
     factory: (table: TTable, context: { db: TDb }) => SQL,
-  ): VirtualField<T, TTable, TDb>;
+  ): VirtualField<T, TTable, TDb, TKind>;
 }
 
 export interface VirtualHelpers {
-  text: ExpressionFactory<string>;
-  number: ExpressionFactory<number>;
-  boolean: ExpressionFactory<boolean>;
-  timestamp: ExpressionFactory<Date>;
-  nullable<T, TTable, TDb>(
-    field: VirtualField<T, TTable, TDb>,
-  ): VirtualField<T | null, TTable, TDb>;
+  text: ExpressionFactory<string, "text">;
+  number: ExpressionFactory<number, "number">;
+  boolean: ExpressionFactory<boolean, "boolean">;
+  timestamp: ExpressionFactory<Date, "timestamp">;
+  nullable<T, TTable, TDb, TKind extends VirtualFieldKind>(
+    field: VirtualField<T, TTable, TDb, TKind>,
+  ): VirtualField<T | null, TTable, TDb, TKind>;
   scalar<TTable, TDb, Q extends TypedQueryBuilder<any, any>>(
     factory: (
       table: TTable,
       context: { db: TDb },
     ) => Q & (SingleScalar<NoInfer<Q>> extends false ? never : unknown),
-  ): VirtualField<ScalarResult<Q>, TTable, TDb>;
+  ): VirtualField<ScalarResult<Q>, TTable, TDb, "scalar">;
   scalar<Q extends TypedQueryBuilder<any, any>>(
     query: Q & (SingleScalar<NoInfer<Q>> extends false ? never : unknown),
-  ): VirtualField<ScalarResult<Q>>;
+  ): VirtualField<ScalarResult<Q>, any, any, "scalar">;
 }
 
 export const virtual: VirtualHelpers = {
@@ -65,9 +73,9 @@ export const virtual: VirtualHelpers = {
   number: expression("number", Number),
   boolean: expression("boolean", (value) => value === true || value === "t" || value === 1),
   timestamp: expression("timestamp", (value) => (value instanceof Date ? value : new Date(value))),
-  nullable<T, TTable, TDb>(
-    field: VirtualField<T, TTable, TDb>,
-  ): VirtualField<T | null, TTable, TDb> {
+  nullable<T, TTable, TDb, TKind extends VirtualFieldKind>(
+    field: VirtualField<T, TTable, TDb, TKind>,
+  ): VirtualField<T | null, TTable, TDb, TKind> {
     return { ...field, nullable: true };
   },
   scalar<TTable, TDb, Q extends TypedQueryBuilder<any, any>>(
@@ -77,7 +85,7 @@ export const virtual: VirtualHelpers = {
           table: TTable,
           context: { db: TDb },
         ) => Q & (SingleScalar<NoInfer<Q>> extends false ? never : unknown)),
-  ): VirtualField<ScalarResult<Q>, TTable, TDb> {
+  ): VirtualField<ScalarResult<Q>, TTable, TDb, "scalar"> {
     return {
       kind: "scalar",
       nullable: true,
@@ -100,6 +108,46 @@ export const virtual: VirtualHelpers = {
     };
   },
 };
+
+type ModelFor<
+  S extends QueryEngineSchema,
+  D extends QueryEngineDb,
+  K extends keyof S,
+> = NonNullable<ModelDefinitions<S, D>[K]>;
+
+/**
+ * Type one model of `createQueryEngine({ models })` on its own, outside the engine call: the
+ * definition comes back as is, checked against the table. Pass `{ schema, db }` so a `virtual`
+ * factory's `(table, { db })` is typed with your database.
+ *
+ * ```ts
+ * const users = defineModel({ schema, db }, "users", {
+ *   private: ["passwordHash"],
+ *   virtual: (t, { db }) => ({ fullName: virtual.text(sql`${t.first} || ' ' || ${t.last}`) }),
+ * });
+ * createQueryEngine({ db, schema, relations, models: { users } });
+ * ```
+ */
+export function defineModel<
+  S extends QueryEngineSchema,
+  D extends QueryEngineDb,
+  const K extends Extract<keyof S, string>,
+  const T extends ModelFor<S, D, K>,
+>(source: { schema: S; db: D }, table: K, definition: T & ModelFor<S, D, K>): T;
+export function defineModel<
+  S extends QueryEngineSchema,
+  const K extends Extract<keyof S, string>,
+  const T extends ModelFor<S, QueryEngineDb, K>,
+>(schema: S, table: K, definition: T & ModelFor<S, QueryEngineDb, K>): T;
+export function defineModel(source: any, table: string, definition: unknown): unknown {
+  const schema =
+    source && typeof source === "object" && "schema" in source && "db" in source
+      ? source.schema
+      : source;
+  if (!schema || typeof schema !== "object" || !(table in schema))
+    throw new Error(`Unknown model "${table}"`);
+  return definition;
+}
 
 export interface RuntimeModel {
   private?: readonly string[];
@@ -174,6 +222,140 @@ export function hasModelPolicies(
 
 export interface RuntimeView {
   select: Record<string, true | RuntimeView>;
+  queryable?: unknown;
+}
+
+/**
+ * The field paths a view selects, as `queryable: "selected"` reads them: each selected column or
+ * virtual, `rel.<column>` for the visible columns of a `rel: true` relation (what it hydrates),
+ * and the nested paths of a `rel: { select }` relation.
+ */
+export function selectedFieldPaths(
+  config: {
+    schema: Record<string, any>;
+    relations: Record<string, any>;
+    models?: Record<string, RuntimeModel>;
+  },
+  root: string,
+  view: RuntimeView,
+  prefix = "",
+): string[] {
+  const columns = getColumns(config.schema[root]);
+  const model = config.models?.[root];
+  const paths: string[] = [];
+  for (const [key, value] of Object.entries(view.select)) {
+    if (key in columns || model?.virtual?.[key]) {
+      paths.push(`${prefix}${key}`);
+      continue;
+    }
+    const target = config.relations[root]?.relations?.[key]?.targetTableName;
+    if (!target) continue;
+    if (value === true) {
+      const targetModel = config.models?.[target];
+      for (const column of Object.keys(getColumns(config.schema[target]))) {
+        if (targetModel?.private?.includes(column) || targetModel?.hidden?.includes(column))
+          continue;
+        paths.push(`${prefix}${key}.${column}`);
+      }
+      continue;
+    }
+    paths.push(...selectedFieldPaths(config, target, value, `${prefix}${key}.`));
+  }
+  return paths;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function mergeSelect(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const result: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === false) {
+      delete result[key];
+      continue;
+    }
+    const current = result[key];
+    if (
+      isPlainObject(value) &&
+      isPlainObject(value.select) &&
+      isPlainObject(current) &&
+      isPlainObject(current.select)
+    ) {
+      result[key] = { ...current, select: mergeSelect(current.select, value.select) };
+      continue;
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
+type ViewSelectInput = {
+  readonly [key: string]: true | false | { readonly select: ViewSelectInput };
+};
+type Simplify<T> = { [K in keyof T]: T[K] } & {};
+
+type MergeSelect<B, P> = Simplify<{
+  -readonly [
+    K in keyof B | keyof P as K extends keyof P ? (P[K] extends false ? never : K) : K
+  ]: K extends keyof P
+    ? P[K] extends { select: infer PS }
+      ? K extends keyof B
+        ? B[K] extends { select: infer BS }
+          ? { select: MergeSelect<BS, PS> }
+          : { select: MergeSelect<{}, PS> }
+        : { select: MergeSelect<{}, PS> }
+      : P[K]
+    : K extends keyof B
+      ? B[K] extends { select: infer BS }
+        ? { select: MergeSelect<BS, {}> }
+        : B[K]
+      : never;
+}>;
+
+/** The view `extendView(base, patch)` returns. */
+export type ExtendedView<B, P> = Simplify<
+  {
+    select: MergeSelect<
+      B extends { select: infer BS } ? BS : {},
+      P extends { select: infer PS } ? PS : {}
+    >;
+  } & (P extends { queryable: infer Q }
+    ? { queryable: Q }
+    : B extends { queryable: infer Q }
+      ? { queryable: Q }
+      : {})
+>;
+
+/**
+ * Derive a view from another: `patch.select` is merged into `base.select`, relation by relation.
+ * `false` drops a key; `true` and `{ select }` replace each other; `patch.queryable` replaces
+ * `base.queryable`. Literals need no `as const`.
+ *
+ * ```ts
+ * const list = { select: { name: true, company: { select: { name: true } } } };
+ * const detail = extendView(list, { select: { email: true, company: { select: { country: true } } } });
+ * ```
+ */
+export function extendView<
+  const B extends { readonly select: ViewSelectInput; readonly queryable?: unknown },
+  const P extends { readonly select?: ViewSelectInput; readonly queryable?: unknown },
+>(base: B, patch: P): ExtendedView<B, P> {
+  if (!isPlainObject(base) || !isPlainObject(base.select))
+    throw new Error("extendView needs a base view with a select object");
+  if (!isPlainObject(patch)) throw new Error("extendView needs a patch object");
+  const view: Record<string, unknown> = {
+    select: mergeSelect(
+      base.select as Record<string, unknown>,
+      (patch.select ?? {}) as Record<string, unknown>,
+    ),
+  };
+  const queryable = patch.queryable ?? base.queryable;
+  if (queryable !== undefined) view.queryable = queryable;
+  return view as ExtendedView<B, P>;
 }
 
 export function validateModels(

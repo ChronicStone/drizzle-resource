@@ -93,7 +93,10 @@ const documentsResource = engine.defineResource("documents", {
   query: { pagination: { maxCount: "exact" } },
 });
 
-function request(extra: Partial<QueryRequestInput> = {}, count = "exact"): QueryRequestInput {
+function request(
+  extra: Partial<QueryRequestInput<any>> = {},
+  count = "exact",
+): QueryRequestInput<any> {
   return {
     pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count } as never,
     filters: [],
@@ -318,7 +321,7 @@ describe.skipIf(!connectionString)("speed optimizations on PostgreSQL", () => {
 
   describe("facets that cannot match", () => {
     const empty = [{ type: "condition", key: "code", operator: "gt", value: 1_000_000 }] as const;
-    const facets: QueryFacetRequest[] = [
+    const facets: QueryFacetRequest<any>[] = [
       { key: "kind" },
       { key: "tier", mode: "include-self", missing: true },
       // `code` is the filtered key: without its own filter this facet still has buckets.
@@ -414,7 +417,7 @@ describe.skipIf(!connectionString)("speed optimizations on PostgreSQL", () => {
     it("weights a relation facet under root filters and a scope, without a known count", async () => {
       // The scope keeps 13,333 rows, the filter 11,667 of them: above the split threshold.
       const filters = [{ type: "condition", key: "code", operator: "lt", value: 15_000 }] as const;
-      const facets: QueryFacetRequest[] = [
+      const facets: QueryFacetRequest<any>[] = [
         { key: "owner.region" },
         { key: "owner.name", limit: 5 },
       ];
@@ -441,7 +444,7 @@ describe.skipIf(!connectionString)("speed optimizations on PostgreSQL", () => {
   });
 
   describe("low-cardinality root facets after a split", () => {
-    const facets: QueryFacetRequest[] = [
+    const facets: QueryFacetRequest<any>[] = [
       { key: "kind" },
       { key: "tier", limit: 2 },
       { key: "active", missing: true },

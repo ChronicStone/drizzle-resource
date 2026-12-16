@@ -3,7 +3,7 @@ import { integer, pgTable, uuid, varchar } from "drizzle-orm/pg-core";
 import { defineRelationsPart } from "drizzle-orm";
 
 import { createQueryEngine } from "../index.js";
-import type { QueryRequest } from "../index.js";
+import type { QueryRequest, QueryRequestInput } from "../index.js";
 
 const companies = pgTable("companies", {
   id: uuid().defaultRandom().primaryKey(),
@@ -120,7 +120,7 @@ describe("defineResource", () => {
     count: "exact" as const,
     rowCount,
   });
-  const baseRequest: QueryRequest = {
+  const baseRequest: QueryRequestInput<any> = {
     pagination: {
       mode: "offset",
       pageIndex: 1,
@@ -296,7 +296,7 @@ describe("defineResource", () => {
         search: {
           fields: ["fullName"],
         },
-      } as QueryRequest,
+      } as QueryRequestInput<any>,
       context: {},
     });
 
@@ -563,7 +563,7 @@ describe("defineResource", () => {
       },
     });
 
-    const request: QueryRequest = {
+    const request: QueryRequestInput<any> = {
       ...baseRequest,
       facets: [
         {
@@ -902,6 +902,7 @@ describe("defineResource", () => {
       resource.query({
         request: {
           ...baseRequest,
+          // @ts-expect-error unknown fields fail at compile time, and at runtime
           sorting: [{ key: "unknown", dir: "asc" }],
         },
       }),
@@ -913,6 +914,7 @@ describe("defineResource", () => {
           ...baseRequest,
           search: {
             value: "ada",
+            // @ts-expect-error unknown fields fail at compile time, and at runtime
             fields: ["unknown"],
           },
         },
@@ -927,6 +929,7 @@ describe("defineResource", () => {
           filters: [
             {
               type: "condition",
+              // @ts-expect-error unknown fields fail at compile time, and at runtime
               key: "unknown",
               operator: "is",
               value: "Ada",
@@ -939,6 +942,7 @@ describe("defineResource", () => {
     await expect(
       resource.queryFacets({
         request: baseRequest,
+        // @ts-expect-error unknown fields fail at compile time, and at runtime
         facets: [{ key: "unknown" }],
       }),
     ).rejects.toThrow('Unknown facet field "unknown" for resource "employees"');

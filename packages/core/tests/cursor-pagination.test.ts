@@ -4,6 +4,7 @@ import { PgDialect, pgTable, uuid, varchar } from "drizzle-orm/pg-core";
 import { describe, expect, it } from "vite-plus/test";
 
 import { createQueryEngine } from "../index.js";
+import type { QueryRequestInput } from "../index.js";
 import { decodeCursor } from "../src/cursor.js";
 
 const departments = pgTable("departments", {
@@ -119,7 +120,10 @@ function createDatabase(pages: Array<Array<Record<string, unknown>>>, rowCount =
   return { db, trace };
 }
 
-function request(cursor: string | null = null, count: "none" | "exact" = "none") {
+function request(
+  cursor: string | null = null,
+  count: "none" | "exact" = "none",
+): QueryRequestInput<any> {
   return {
     pagination: { mode: "cursor" as const, cursor, pageSize: 2, count },
     sorting: [{ key: "fullName", dir: "asc" as const }],

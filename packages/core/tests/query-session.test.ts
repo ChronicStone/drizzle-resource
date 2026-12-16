@@ -5,7 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 import type { SQL } from "drizzle-orm";
 
 import { createQueryEngine } from "../index.js";
-import type { QueryFilterCondition, QueryRequest } from "../index.js";
+import type { QueryFilterCondition, QueryRequestInput } from "../index.js";
 
 const items = pgTable("items", {
   id: text().primaryKey(),
@@ -56,7 +56,7 @@ function makeDatabase(label: string) {
   };
 }
 
-const baseRequest: QueryRequest = {
+const baseRequest: QueryRequestInput<any> = {
   pagination: { mode: "offset", pageIndex: 1, pageSize: 1, count: "none" },
   sorting: [],
   filters: [],

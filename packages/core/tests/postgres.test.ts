@@ -6,7 +6,7 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 
 import { createQueryEngine } from "../index.js";
-import type { QueryRequestInput } from "../index.js";
+import type { QueryFacetRequest, QueryFilterNode, QueryRequestInput } from "../index.js";
 
 const connectionString = process.env.TEST_DATABASE_URL;
 const namespace = pgSchema(`resource_test_${randomUUID().replaceAll("-", "")}`);
@@ -100,7 +100,7 @@ const splitResource = engine.defineResource("items", {
     scope: (filters) => filters.is("tenant", "a"),
   },
 });
-const request: QueryRequestInput = {
+const request: QueryRequestInput<any> = {
   pagination: { mode: "offset", pageIndex: 1, pageSize: 2, count: "exact" },
   filters: [],
   search: { value: "", fields: [] },
@@ -232,7 +232,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
       query: { pagination: { maxCount: "exact", modes: ["offset", "cursor"] } },
     });
     for (const direction of ["asc", "desc"] as const) {
-      const sorting = [
+      const sorting: QueryRequestInput<any>["sorting"] = [
         { key: "code", dir: direction },
         { key: "id", dir: direction },
       ];
@@ -249,7 +249,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
       expect([...first.ids, ...next.ids]).toEqual(direction === "asc" ? [1, 2] : [2, 1]);
       expect(statements.at(-1)).toContain(direction === "asc" ? ") > (" : ") < (");
     }
-    const sorting = [
+    const sorting: QueryRequestInput<any>["sorting"] = [
       { key: "code", dir: "desc" as const },
       { key: "id", dir: "asc" as const },
     ];
@@ -323,7 +323,10 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
           sql`insert into ${items} select n,'a','extra',1,true,case n%4 when 0 then null when 1 then 99 when 2 then 1 else 3 end from generate_series(100, 10099) n`,
         );
         await tx.execute(sql`analyze ${items}`);
-        const input = { ...request, facets: [{ key: "category.name", missing: true, limit: 1 }] };
+        const input: QueryRequestInput<any> & { facets: QueryFacetRequest<any>[] } = {
+          ...request,
+          facets: [{ key: "category.name", missing: true, limit: 1 }],
+        };
         const ordinary = await report.query({ db: tx, request: input });
         const start = statements.length;
         const weighted = await report.query({ db: tx, request: input, summary: true });
@@ -377,7 +380,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
   });
 
   describe("isEmpty / isNotEmpty", () => {
-    async function ids(filters: QueryRequestInput["filters"]) {
+    async function ids(filters: QueryRequestInput<any>["filters"]) {
       const result = await resource.queryIds({
         request: {
           ...request,
@@ -388,8 +391,10 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
       });
       return result.ids;
     }
-    const empty = (key: string, operator: "isEmpty" | "isNotEmpty" = "isEmpty") =>
-      ({ type: "condition", key, operator, value: null }) as const;
+    const empty = (
+      key: string,
+      operator: "isEmpty" | "isNotEmpty" = "isEmpty",
+    ): QueryFilterNode<any> => ({ type: "condition", key, operator, value: null });
 
     it("matches a null column, a missing to-one relation and no to-many row", async () => {
       expect([
@@ -410,7 +415,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
             combinator: "or",
             children: [{ type: "condition", key, operator: "isAnyOf", value: [value] }, empty(key)],
           },
-        ] as QueryRequestInput["filters"];
+        ] as QueryRequestInput<any>["filters"];
       const not = (key: string, value: string) =>
         [
           {
@@ -421,7 +426,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
               empty(key, "isNotEmpty"),
             ],
           },
-        ] as QueryRequestInput["filters"];
+        ] as QueryRequestInput<any>["filters"];
       expect([
         await ids(or("category.name", "Alpha")),
         await ids(or("tags.label", "blue")),
@@ -432,7 +437,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
 
     it("applies every isNot value, and reads isNot on a to-many path as « has none of them »", async () => {
       const not = (key: string, value: unknown[]) =>
-        [{ type: "condition", key, operator: "isNot", value }] as QueryRequestInput["filters"];
+        [{ type: "condition", key, operator: "isNot", value }] as QueryRequestInput<any>["filters"];
       expect([
         await ids(not("name", ["One", "Two"])),
         await ids(not("tags.label", ["red"])),
@@ -442,7 +447,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
     });
 
     it("keeps rows without an optional to-one relation when sorting on it", async () => {
-      const sorted = (filters: QueryRequestInput["filters"]) =>
+      const sorted = (filters: QueryRequestInput<any>["filters"]) =>
         resource.queryIds({
           request: {
             ...request,
@@ -532,7 +537,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
     ]);
   });
   it("batches compatible facets without changing types, ordering, totals or cursors", async () => {
-    const requests: QueryRequestInput[] = [
+    const requests: QueryRequestInput<any>[] = [
       request,
       { ...request, filters: [{ type: "condition", key: "rank", operator: "is", value: 1 }] },
       {
@@ -573,7 +578,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
   });
 
   it("answers facets the same whether they share a statement or run separately", async () => {
-    const requests: QueryRequestInput[] = [
+    const requests: QueryRequestInput<any>[] = [
       request,
       { ...request, filters: [{ type: "condition", key: "rank", operator: "is", value: 1 }] },
       { ...request, search: { value: "o", fields: ["name"] } },
@@ -710,7 +715,10 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
   });
 
   it("sorts on an optional relation without restricting rows or joining it into aggregates", async () => {
-    const sorted = { ...request, sorting: [{ key: "category.name", dir: "asc" as const }] };
+    const sorted: QueryRequestInput<any> = {
+      ...request,
+      sorting: [{ key: "category.name", dir: "asc" as const }],
+    };
     const start = statements.length;
     const result = await resource.queryIds({ request: sorted });
     expect(result.ids).toEqual([1, 2]);
@@ -885,7 +893,7 @@ describe.skipIf(!connectionString)("PostgreSQL query pipeline", () => {
     expect(queries.filter((query) => query.includes(" union "))).not.toHaveLength(0);
     expect(queries.some((query) => query.includes('"categories"."id" in (select'))).toBe(false);
     for (const value of ["One", "Alpha", "Beta"]) {
-      const filtered = {
+      const filtered: QueryRequestInput<any> = {
         ...request,
         filters: [
           {

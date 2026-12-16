@@ -45,7 +45,7 @@ const resource = engine.defineResource("items", {
   },
 });
 
-function request(overrides: Partial<QueryRequestInput> = {}): QueryRequestInput {
+function request(overrides: Partial<QueryRequestInput<any>> = {}): QueryRequestInput<any> {
   return {
     pagination: { mode: "offset", pageIndex: 1, pageSize: 100, count: "none" },
     filters: [],
@@ -56,7 +56,7 @@ function request(overrides: Partial<QueryRequestInput> = {}): QueryRequestInput 
 }
 
 /** The IDs the embedded statement matches, read through the caller's own query. */
-async function embeddedIds(input: QueryRequestInput, context?: { tenant?: string }) {
+async function embeddedIds(input: QueryRequestInput<any>, context?: { tenant?: string }) {
   const rows = await db
     .select({ id: items.id })
     .from(items)
@@ -64,7 +64,7 @@ async function embeddedIds(input: QueryRequestInput, context?: { tenant?: string
   return rows.map((row) => row.id).sort((a, b) => a - b);
 }
 
-async function loadedIds(input: QueryRequestInput, context?: { tenant?: string }) {
+async function loadedIds(input: QueryRequestInput<any>, context?: { tenant?: string }) {
   const response = await resource.queryIds({ request: input, context });
   return [...response.ids].sort((a, b) => a - b);
 }
@@ -108,7 +108,7 @@ describe.skipIf(!connectionString)("resource.idsQuery", () => {
     await client.end();
   });
 
-  const cases: Array<[string, QueryRequestInput, number[]]> = [
+  const cases: Array<[string, QueryRequestInput<any>, number[]]> = [
     ["no filter", request(), [1, 2, 3, 4, 5]],
     [
       "a root filter",

@@ -82,9 +82,9 @@ const guarded = engine.defineResource("docs", {
 });
 
 function request(
-  pagination: Partial<Extract<QueryRequestInput["pagination"], { mode?: "offset" }>> = {},
-  extra: Partial<QueryRequestInput> = {},
-): QueryRequestInput {
+  pagination: Partial<Extract<QueryRequestInput<any>["pagination"], { mode?: "offset" }>> = {},
+  extra: Partial<QueryRequestInput<any>> = {},
+): QueryRequestInput<any> {
   return {
     pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "capped", ...pagination },
     filters: [],
@@ -450,7 +450,7 @@ describe.skipIf(!connectionString)("count modes and guards", () => {
 
     it("counts an offset page with no count asked as capped", async () => {
       const { pagination: _ignored, ...rest } = request();
-      const result = await lowered.queryIds({ request: rest as QueryRequestInput });
+      const result = await lowered.queryIds({ request: rest as QueryRequestInput<any> });
       expect(result.pageInfo).toMatchObject({ count: "capped" });
     });
 
@@ -703,8 +703,8 @@ describe.skipIf(!connectionString)("count modes and guards", () => {
     function searching(
       value: string,
       count: "none" | "capped" | "estimated" | "exact",
-      filters: QueryRequestInput["filters"] = [],
-    ) {
+      filters: QueryRequestInput<any>["filters"] = [],
+    ): QueryRequestInput<any> {
       return {
         pagination: { mode: "offset" as const, pageIndex: 1, pageSize: 5, count },
         filters,
@@ -765,7 +765,7 @@ describe.skipIf(!connectionString)("count modes and guards", () => {
       // Every zebra note joins 4,000 aliases: 12,000 rows for 3 notes. A branch that kept copies
       // would fill the probe's 10,001 rows with them and lose a note.
       events.length = 0;
-      const filters: QueryRequestInput["filters"] = [
+      const filters: QueryRequestInput<any>["filters"] = [
         { type: "condition", key: "alias.alias", operator: "isNotEmpty", value: null },
       ];
       const result = await search.queryIds({ request: searching("zebra", "exact", filters) });

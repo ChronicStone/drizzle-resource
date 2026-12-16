@@ -135,7 +135,10 @@ const skippingGrouped = define(
   { countCap: 10 },
 );
 
-function request(extra: Partial<QueryRequestInput> = {}, count = "exact"): QueryRequestInput {
+function request(
+  extra: Partial<QueryRequestInput<any>> = {},
+  count = "exact",
+): QueryRequestInput<any> {
   return {
     pagination: { mode: "offset", pageIndex: 1, pageSize: 5, count } as never,
     filters: [],
@@ -144,7 +147,7 @@ function request(extra: Partial<QueryRequestInput> = {}, count = "exact"): Query
     ...extra,
   };
 }
-const facets: QueryFacetRequest[] = [
+const facets: QueryFacetRequest<any>[] = [
   { key: "kind" },
   { key: "region", limit: 2 },
   { key: "flag", missing: true },
@@ -266,7 +269,7 @@ describe.skipIf(!connectionString)("facets split into statements", () => {
 
   it("runs at most four statements at a time, on several connections", async () => {
     overlap.peak = 0;
-    const many: QueryFacetRequest[] = [
+    const many: QueryFacetRequest<any>[] = [
       { key: "kind" },
       { key: "kind", limit: 2 },
       { key: "region" },
@@ -283,7 +286,7 @@ describe.skipIf(!connectionString)("facets split into statements", () => {
 
   it("counts the estimate of an estimated count in the same limit", async () => {
     overlap.peak = 0;
-    const many: QueryFacetRequest[] = [
+    const many: QueryFacetRequest<any>[] = [
       { key: "kind" },
       { key: "kind", limit: 2 },
       { key: "region" },
@@ -345,7 +348,7 @@ describe.skipIf(!connectionString)("facets split into statements", () => {
       ],
     });
     // Both facets keep the whole filter, so they share one statement.
-    const asked: QueryFacetRequest[] = [
+    const asked: QueryFacetRequest<any>[] = [
       { key: "kind", mode: "include-self" },
       { key: "owner.name", mode: "include-self" },
     ];
