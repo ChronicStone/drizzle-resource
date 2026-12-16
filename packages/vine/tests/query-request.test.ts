@@ -105,7 +105,7 @@ describe("Vine request schema", () => {
       pagination: { mode: "cursor", pageSize: 7, count: "none", cursor: null },
       sorting: [{ key: "id", dir: "asc" }],
       filters: [],
-      search: { value: "", fields: ["name"] },
+      search: { value: "", fields: [] },
     });
 
     await expect(
@@ -120,7 +120,7 @@ describe("Vine request schema", () => {
         pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "exact" },
         sorting: [{ key: "id", dir: "asc" }],
         filters: [],
-        search: { value: "", fields: ["name"] },
+        search: { value: "", fields: [] },
         facets: [{ key: "status", limit: 2 }],
       },
     });
@@ -137,7 +137,7 @@ describe("Vine request schema", () => {
       pagination: { mode: "offset", pageIndex: 1, pageSize: 10, count: "exact" },
       sorting: [{ key: "id", dir: "asc" }],
       filters: [],
-      search: { value: "", fields: ["name"] },
+      search: { value: "", fields: [] },
     });
 
     await expect(
@@ -160,6 +160,17 @@ describe("Vine request schema", () => {
       sorting: [{ key: "id", dir: "asc" }],
       filters: [],
       search: { value: "", fields: ["name"] },
+    });
+  });
+
+  it("reads a null search value, as Adonis sends an empty string, as an empty search", async () => {
+    const validator = vine.create(requestSchema(resource));
+
+    await expect(
+      validator.validate({ search: { value: null, fields: [] } }),
+    ).resolves.toMatchObject({ search: { value: "", fields: [] } });
+    await expect(validator.validate({ search: { value: null } })).resolves.toMatchObject({
+      search: { value: "", fields: [] },
     });
   });
 

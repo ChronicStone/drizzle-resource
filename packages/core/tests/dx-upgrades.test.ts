@@ -356,6 +356,21 @@ describe("view queryable and query.access", () => {
     ).rejects.toThrow('Facet field "nickname" is not allowed for resource "people"');
   });
 
+  it("searches the defaults access leaves when the request names no fields", async () => {
+    const { resource, last } = capture({
+      query: {
+        search: { allowed: ["name", "nickname"] },
+        access: () => ({ hidden: ["nickname"] }),
+      },
+    });
+    // A validated request carries `fields: []`: it must not reach the hidden default.
+    await resource.query({ request: { search: { value: "x", fields: [] } } });
+    expect(last().search.fields).toEqual(["name"]);
+    await expect(
+      resource.query({ request: { search: { value: "x", fields: ["nickname"] } } }),
+    ).rejects.toThrow('Search field "nickname" is not allowed for resource "people"');
+  });
+
   it("intersects access(context) with the view, on every method", async () => {
     const { resource } = capture({
       views,

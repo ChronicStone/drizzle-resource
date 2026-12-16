@@ -427,9 +427,6 @@ export function requestSchema(
   const defaultCount =
     contract.defaults.pagination?.count ?? (defaultMode === "cursor" ? "none" : "exact");
   const defaultSorting = [...(contract.defaults.sorting ?? [])];
-  const defaultSearchFields = [...resource.queryConfig.search.defaults].filter((field) =>
-    contract.search.has(field),
-  );
 
   const pageSize = v.pipe(
     v.number(),
@@ -530,16 +527,11 @@ export function requestSchema(
         v.transform((input) => (typeof input === "string" ? { value: input } : input)),
         v.strictObject({
           value: v.optional(v.string(), ""),
-          fields: v.optional(
-            v.pipe(
-              v.array(allowedString(contract.search, "Search field")),
-              v.transform((value) => (value.length > 0 ? value : defaultSearchFields)),
-            ),
-            defaultSearchFields,
-          ),
+          // No fields: the engine searches the defaults the caller's `query.access` leaves.
+          fields: v.optional(v.array(allowedString(contract.search, "Search field")), []),
         }),
       ),
-      { value: "", fields: defaultSearchFields },
+      { value: "", fields: [] },
     ),
     facets: v.optional(
       v.pipe(

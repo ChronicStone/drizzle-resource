@@ -115,6 +115,18 @@ describe("typed requests", () => {
     expectTypeOf<"missing">().not.toExtend<Field>();
   });
 
+  it("accepts a request built for a subset of the fields, and rejects an unknown field", () => {
+    const subset: QueryRequestInput<"name" | "upperName"> = {
+      filters: (f) => f.is("name", "Ada"),
+      sorting: [{ key: "upperName", dir: "desc" }],
+    };
+    expectTypeOf(subset).toExtend<typeof resource.$infer.request>();
+    void (() => resource.query({ request: subset }));
+    const wrong: QueryRequestInput<"name" | "missing"> = {};
+    // @ts-expect-error a field the resource does not have
+    void (() => resource.query({ request: wrong }));
+  });
+
   it("accepts partial requests, a string search and a filter function", () => {
     expectTypeOf<{}>().toExtend<typeof resource.$infer.request>();
     void (() => resource.query({}));

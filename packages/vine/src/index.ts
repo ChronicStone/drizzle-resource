@@ -331,7 +331,14 @@ function isValidRequestShape(
   if (hasOwnValue(value, "search")) {
     if (typeof value.search !== "string") {
       if (!isRecord(value.search) || !hasOnlyKeys(value.search, ["value", "fields"])) return false;
-      if (value.search.value !== undefined && typeof value.search.value !== "string") return false;
+      // Adonis turns an empty string into `null` (`convertEmptyStringsToNull`): it is an empty search.
+      if (
+        value.search.value !== undefined &&
+        value.search.value !== null &&
+        typeof value.search.value !== "string"
+      ) {
+        return false;
+      }
       if (value.search.fields !== undefined && !Array.isArray(value.search.fields)) return false;
     }
   }
@@ -340,10 +347,7 @@ function isValidRequestShape(
   return true;
 }
 
-function normalizeRequestDefaults(
-  contract: ReturnType<typeof resolveQueryRequestContract>,
-  defaultSearchFields: string[],
-) {
+function normalizeRequestDefaults(contract: ReturnType<typeof resolveQueryRequestContract>) {
   return vine.createRule((value, _options, field) => {
     if (!isRecord(value)) return;
 
@@ -405,10 +409,8 @@ function normalizeRequestDefaults(
           : {};
     const search = {
       value: typeof searchInput.value === "string" ? searchInput.value : "",
-      fields:
-        Array.isArray(searchInput.fields) && searchInput.fields.length > 0
-          ? searchInput.fields
-          : defaultSearchFields,
+      // No fields: the engine searches the defaults the caller's `query.access` leaves.
+      fields: Array.isArray(searchInput.fields) ? searchInput.fields : [],
     };
 
     field.mutate(
@@ -515,9 +517,6 @@ export function requestSchema(
   override?: QueryRequestSchemaOverride,
 ): QueryRequestVineSchema {
   const contract = resolveQueryRequestContract(resource, override);
-  const defaultSearchFields = [...resource.queryConfig.search.defaults].filter((field) =>
-    contract.search.has(field),
-  );
   const schema = new VineObject<
     QueryRequestVineSchemaProperties,
     QueryRequestVineInput,
@@ -526,7 +525,7 @@ export function requestSchema(
   >(requestSchemaProperties(contract, enumFilterValues(resource, contract.filters)))
     .use(strictObjectRule(["pagination", "sorting", "filters", "search", "facets"]))
     .use(reportRequestErrors(contract)())
-    .use(normalizeRequestDefaults(contract, defaultSearchFields)());
+    .use(normalizeRequestDefaults(contract)());
 
   return schema;
 }

@@ -413,9 +413,6 @@ export function requestSchema(resource: any, override?: QueryRequestSchemaOverri
   const defaultCount =
     contract.defaults.pagination?.count ?? (defaultMode === "cursor" ? "none" : "exact");
   const defaultSorting = [...(contract.defaults.sorting ?? [])];
-  const defaultSearchFields = [...resource.queryConfig.search.defaults].filter((field) =>
-    contract.search.has(field),
-  );
 
   const pageSize = z.number().int().positive().max(contract.limits.maxPageSize);
   const offsetPagination = z.strictObject({
@@ -491,13 +488,11 @@ export function requestSchema(resource: any, override?: QueryRequestSchemaOverri
         (input) => (typeof input === "string" ? { value: input } : input),
         z.object({
           value: z.string().default(""),
-          fields: z
-            .array(allowedString(contract.search, "Search field"))
-            .transform((value) => (value.length > 0 ? value : defaultSearchFields))
-            .default(defaultSearchFields),
+          // No fields: the engine searches the defaults the caller's `query.access` leaves.
+          fields: z.array(allowedString(contract.search, "Search field")).default([]),
         }),
       )
-      .default({ value: "", fields: defaultSearchFields }),
+      .default({ value: "", fields: [] }),
     facets: z
       .array(
         z.strictObject({

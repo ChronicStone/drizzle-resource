@@ -225,9 +225,9 @@ describe("requestSchema pagination and search follow the engine's request normal
     expect(accepts(resource, { pagination: { cursor: "x".repeat(5000) } })).toBe(false);
   });
 
-  it("accepts a bare string search and fills the default search fields", () => {
-    const fields = [...resource.queryConfig.search.defaults];
-    expect(fields.length).toBeGreaterThan(0);
+  it("accepts a bare string search and leaves the fields to the engine", () => {
+    // The engine fills the defaults the caller's `query.access` leaves; the schema can't know them.
+    const fields: string[] = [];
     const parsed = parseRequest(resource, { search: "ada" });
     expect(parsed.search).toEqual({ value: "ada", fields });
     expectTypeOf(v.parse(requestSchema(resource), { search: "ada" }).search).toEqualTypeOf<{
