@@ -198,15 +198,15 @@ function fieldList(value: unknown, location: string, known: ReadonlySet<string>)
   if (!Array.isArray(value)) throw new Error(`${location} must be an array of field paths`);
   const fields: string[] = [];
   for (const field of value) {
-    if (typeof field === "string" && known.has(field)) {
-      fields.push(field);
-      continue;
-    }
     const prefix = `${String(field)}.`;
     const nested =
       typeof field === "string" ? [...known].filter((path) => path.startsWith(prefix)) : [];
-    if (nested.length === 0) throw new Error(`Unknown field "${String(field)}" in ${location}`);
-    fields.push(...nested);
+    // A path can be a field and a relation prefix at once: the rule covers both.
+    const own = typeof field === "string" && known.has(field) ? [field] : [];
+    if (own.length === 0 && nested.length === 0) {
+      throw new Error(`Unknown field "${String(field)}" in ${location}`);
+    }
+    fields.push(...own, ...nested);
   }
   return fields;
 }
