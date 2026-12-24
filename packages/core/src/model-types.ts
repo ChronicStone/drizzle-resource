@@ -438,7 +438,8 @@ export interface ConfiguredEngine<
        * `V[N] extends infer View` keeps the check deferred while `V` is still being inferred.
        * Written as `ValidateView<…, V[N]>`, TypeScript contextually types the literal with `V`'s
        * constraint and expands `ValidateView` over every selectable column and relation of the
-       * table, for every resource: about a quarter of a large API's type-check. Same result.
+       * table, for every resource: about a quarter of a large API's type-check. Same rows and
+       * errors; only `readonly` is lost on the arrays of a view's `queryable`.
        */
       views?: V & {
         [N in keyof V]: V[N] extends infer View ? ValidateView<S, R, M, K, W, View> : never;
