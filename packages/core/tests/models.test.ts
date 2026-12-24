@@ -143,6 +143,45 @@ describe("model and view definitions", () => {
     ).toThrow("private field");
   });
 
+  it("rejects unloaded relations, unknown nested fields and queryable paths in views", () => {
+    // Type checks only: the runtime rejects these too, with errors covered above.
+    function typeOnly() {
+      engine.defineResource("accounts", {
+        relations: { entries: true },
+        // @ts-expect-error the resource does not load this relation
+        views: { bad: { select: { account: { select: { id: true } } } } },
+      });
+      engine.defineResource("entries", {
+        relations: { account: true },
+        // @ts-expect-error unknown field of the related table
+        views: { bad: { select: { account: { select: { missing: true } } } } },
+      });
+      const select = { id: true } as const;
+      engine.defineResource("accounts", {
+        relations: { entries: true },
+        views: {
+          // @ts-expect-error queryable paths must be the resource's own
+          bad: { select, queryable: { from: "selected", include: ["entries.missing"] } },
+        },
+      });
+      const valid = engine.defineResource("accounts", {
+        relations: { entries: true },
+        views: {
+          ok: {
+            select: { id: true, upperName: true, entries: { select: { label: true } } },
+            queryable: { from: "selected", include: ["entries.label", "upperName"] },
+          },
+        },
+      });
+      expectTypeOf<typeof valid.$infer.views.ok>().toEqualTypeOf<{
+        id: number;
+        upperName: string;
+        entries: { label: string }[];
+      }>();
+    }
+    expect(typeof typeOnly).toBe("function");
+  });
+
   it("infers views, nested scalar virtuals, decimals and safe defaults", () => {
     expectTypeOf<typeof resource.$infer.views.list>().toEqualTypeOf<{
       name: string;

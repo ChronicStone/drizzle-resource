@@ -434,7 +434,16 @@ export interface ConfiguredEngine<
           Extract<keyof V, string>
         >;
       };
-      views?: V & { [N in keyof V]: ValidateView<S, R, M, K, W, V[N]> };
+      /*
+       * `V[N] extends infer View` keeps the check deferred while `V` is still being inferred.
+       * Written as `ValidateView<…, V[N]>`, TypeScript contextually types the literal with `V`'s
+       * constraint and expands `ValidateView` over every selectable column and relation of the
+       * table, for every resource: about a quarter of a large API's type-check. Same rows and
+       * errors; only `readonly` is lost on the arrays of a view's `queryable`.
+       */
+      views?: V & {
+        [N in keyof V]: V[N] extends infer View ? ValidateView<S, R, M, K, W, View> : never;
+      };
       /**
        * The view `query`, `queryRows`, `scan` and `findById` use when a call names neither a
        * `view` nor a `load`. A name applies to both operations.
