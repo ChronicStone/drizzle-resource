@@ -1,5 +1,12 @@
 # @drizzle-resource/zod
 
+## 3.0.1
+
+### Patch Changes
+
+- Updated dependencies [[`2e2806f`](https://github.com/ChronicStone/drizzle-resource/commit/2e2806fdc9f8372bf6befcac24ddd97fa814ad9e)]:
+  - @drizzle-resource/core@3.0.1
+
 ## 3.0.0
 
 ### Major Changes
